@@ -167,7 +167,9 @@ file and 1 MiB manifest.
 
 Approval requires a clean review **and** a verified response. If the approve response does
 not confirm `action=approved`, an approved submission and a managed skill with the
-submission's name, the run records an error instead of reporting success.
+submission's name, the run records an error instead of reporting success. When that response
+omits the skill object, the approver verifies the published name and `created_by` with the
+submitter read client, so the administrator client is used only for mutations.
 
 ## Revision binding, conflict and idempotency
 
@@ -259,7 +261,7 @@ disabled or failed advisor never turns a failed deterministic review into an app
 | `GET /skill-hub/submissions?status=pending&limit=…&offset=…` | submitter | List pending work |
 | `GET /skill-hub/submissions/{id}` | submitter | Exact detail and reload before decision |
 | `GET /skill-hub/submissions/{id}/archive` | submitter | ZIP plus digest ETag |
-| `GET /skill-hub/skills/{name}` | submitter/admin | Verify an approved skill name and `created_by` |
+| `GET /skill-hub/skills/{name}` | submitter | Verify an approved skill name and `created_by` |
 | `PUT /skill-hub/submissions/{id}/approve` | admin | Approve exactly the reviewed revision |
 | `PUT /skill-hub/submissions/{id}/reject` | admin | Reject exactly the reviewed revision with a code reason |
 | `POST /skill-hub/skills/{name}/versions/{version_id}/restore` | admin | Operator-initiated exact-base restore |
