@@ -113,6 +113,26 @@ export function createLifecycle(opts = {}) {
   const checkpoint = opts.checkpoint || null
   const log = opts.log || (() => {})
   const maxSessions = opts.maxSessions || MAX_TRACKED_SESSIONS
+  // A14: optional UTF-8 byte ceiling for the buffered conversation. 0 keeps
+  // the message-count-only behaviour used by local mode.
+  const maxConversationBytes = Number(opts.maxConversationBytes) || 0
+
+  function capBuffer(unit, maxBuf) {
+    if (unit.buffer.length > maxBuf) unit.buffer = unit.buffer.slice(-maxBuf)
+    if (maxConversationBytes <= 0) return
+    let total = unit.buffer.reduce((n, m) => n + Buffer.byteLength(m.content || "", "utf8"), 0)
+    while (unit.buffer.length > 1 && total > maxConversationBytes) {
+      const dropped = unit.buffer.shift()
+      total -= Buffer.byteLength(dropped.content || "", "utf8")
+    }
+    if (unit.buffer.length === 1 && total > maxConversationBytes) {
+      const only = unit.buffer[0]
+      const raw = Buffer.from(only.content || "", "utf8")
+      const tail = raw.subarray(Math.max(0, raw.length - maxConversationBytes))
+        .toString("utf8").replace(/^\uFFFD+/, "")
+      unit.buffer[0] = { ...only, content: tail }
+    }
+  }
 
   const sessions = new Map() // insertion order = recency (LRU)
 
@@ -264,8 +284,7 @@ export function createLifecycle(opts = {}) {
     if (unit.isReviewer) return
     unit.interrupted = null
     unit.buffer.push({ role, content, timestamp, sessionID: sid })
-    const maxBuf = getConfig().max_conversation_buffer || 50
-    if (unit.buffer.length > maxBuf) unit.buffer = unit.buffer.slice(-maxBuf)
+    capBuffer(unit, getConfig().max_conversation_buffer || 50)
   }
 
   function childRunning(rootID) {
@@ -408,8 +427,7 @@ export function createLifecycle(opts = {}) {
             if (parent && !parent.isReviewer && !st.isReviewer && st.buffer.length) {
               parent.buffer.push(...st.buffer)
               st.buffer = []
-              const maxBuf = getConfig().max_conversation_buffer || 50
-              if (parent.buffer.length > maxBuf) parent.buffer = parent.buffer.slice(-maxBuf)
+              capBuffer(parent, getConfig().max_conversation_buffer || 50)
             }
           }
           break

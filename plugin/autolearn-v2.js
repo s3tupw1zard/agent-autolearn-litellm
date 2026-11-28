@@ -42,6 +42,25 @@ import { createFileCheckpoint, createLifecycle } from "./autolearn-v2-lifecycle.
 
 const MAX_PENDING_TEXTS = 200
 
+// Explicit subscription list (A14): an empty/unknown type list is dropped by
+// OpenCode 2.4.2, and subscribing to everything makes the plugin parse events
+// it can never use. Keep this list in sync with lifecycle.handle().
+export const SUBSCRIBED_EVENT_TYPES = Object.freeze([
+  "session.created",
+  "session.forked",
+  "session.step.started",
+  "session.step.ended",
+  "session.text.ended",
+  "session.compaction.ended",
+  "session.deleted",
+  "session.inbox.enqueued",
+  "session.idle",
+  "execution.started",
+  "execution.succeeded",
+  "execution.failed",
+  "execution.interrupted",
+])
+
 export default {
   id: "autolearn",
   async setup(ctx) {
@@ -54,11 +73,24 @@ export default {
     const backend = await core.memoryBackend()
     const localMemory = backend === "local"
     core.ensureStore({ localMemory })
-    let config = core.parseConfig()
+    // Local mode keeps the flat persona config. LiteLLM mode reads the typed
+    // budgets (defaults, YAML, env) through the CLI so the plugin never
+    // duplicates config precedence; the conservative fallback lives in core.
+    let config = localMemory ? core.parseConfig() : await core.loadBudgets()
+    const refreshBudgets = async () => {
+      if (localMemory) return
+      try {
+        config = await core.loadBudgets()
+      } catch (err) {
+        core.dbg("BUDGET REFRESH FAILED (v2)", err?.message)
+      }
+    }
     const getConfig = () => {
       // OpenCode runs for weeks; a startup-cached config makes live triage
-      // edits invisible. Every trigger path re-reads it.
-      config = core.parseConfig()
+      // edits invisible. Local mode re-reads on every trigger. LiteLLM mode
+      // refreshes asynchronously (see refreshBudgets call sites) because the
+      // typed loader is a subprocess.
+      if (localMemory) config = core.parseConfig()
       return config
     }
     const directory = ctx?.location?.directory || ctx?.directory || process.cwd()
@@ -99,6 +131,9 @@ export default {
       getConfig,
       checkpoint: createFileCheckpoint(join(core.AL_HOME, ".v2-lifecycle.json")),
       log: core.dbg,
+      // A14: cap the buffered conversation (bytes) before a central review
+      // payload is built. Local mode keeps the message-count-only behaviour.
+      maxConversationBytes: localMemory ? 0 : (Number(config.max_review_tokens) || 6000) * 4,
     })
     // assistantMessageID → accumulated text, captured on session.text.ended
     const assistantTexts = new Map()
@@ -129,16 +164,26 @@ export default {
       const reviewMd = core.formatReview(unit.messages, {
         project: projectName(), trigger: unit.trigger,
       })
-      if (!core.throttleCheck(reviewMd, false)) {
+      const budgets = getConfig()
+      // Bound the prompt before the speculative peek so the peek and the
+      // authoritative gate hash identical content. Local mode keeps the
+      // previous unbounded review text.
+      const maxBytes = budgets.backend && budgets.backend !== "local"
+        ? (Number(budgets.max_review_tokens) || 6000) * 4
+        : 0
+      const bounded = core.truncateReview(reviewMd, maxBytes)
+      const reviewBody = bounded.text
+      const throttleMeta = {
+        config: budgets,
+        project: projectName(),
+        location: directory,
+        messageCount: unit.messages.length,
+        session: unit.sessionID,
+        trigger: unit.trigger,
+      }
+      if (!core.throttleCheck(reviewBody, false, throttleMeta)) {
         core.dbg("REVIEW QUEUED by throttle (v2)", unit.messages.length, "messages, trigger", unit.trigger)
         lifecycle.release(unit)
-        return
-      }
-      // Reserve the slice (sessionID + section + content digest) so a second
-      // trigger, a duplicate event or a restarted service cannot review it
-      // again.
-      if (!lifecycle.commit(unit)) {
-        core.dbg("REVIEW SKIPPED: slice already reviewed (v2)", unit.sessionID, unit.section)
         return
       }
 
@@ -146,8 +191,8 @@ export default {
       core.dbg("SPAWN REVIEW (v2)", unit.messages.length, "messages, trigger", unit.trigger)
 
       try {
-        core.runReviewSubprocess({
-          reviewMd,
+        const result = core.runReviewSubprocess({
+          reviewMd: reviewBody,
           title: "autolearn review",
           cwd: directory,
           // Pin the wrapper to the v2 binary so reviews run on the same
@@ -157,14 +202,30 @@ export default {
           messageCount: unit.messages.length,
           project: projectName(),
           trigger: unit.trigger,
+          location: directory,
+          session: unit.sessionID,
+          config: budgets,
         })
-        core.cleanStaleReviews(config)
+        if (!result.ok) {
+          // Paused by the parallelism slot or refused by the throttle: keep
+          // the slice pending so it rides the next trigger instead of losing
+          // the turns that lifecycle.commit() would clear.
+          lifecycle.release(unit)
+          core.dbg("REVIEW NOT SPAWNED (v2)", { throttled: result.throttled, paused: result.paused })
+          return
+        }
+        // Reserve the slice (sessionID + section + content digest) only after
+        // the spawn was admitted, so a refusal never discards the buffer.
+        lifecycle.commit(unit)
+        core.cleanStaleReviews(budgets)
+        void refreshBudgets()
       } catch (err) {
         // @spec CM-RS-011, CM-RS-012
+        lifecycle.release(unit)
         core.dbg("REVIEW SPAWN FAILED (v2)", err.message)
         console.error("[autolearn] Review spawn failed:", err.message)
         try {
-          writeFileSync(join(core.AL_HOME, `review-failed-${Date.now()}.md`), reviewMd)
+          writeFileSync(join(core.AL_HOME, `review-failed-${Date.now()}.md`), reviewBody, { mode: 0o600 })
         } catch {}
       } finally {
         // @spec CM-RS-005
@@ -192,6 +253,7 @@ export default {
       if (type === "session.created" && sid) {
         const st = lifecycle.state(sid)
         if (st && !st.parentID && !lifecycle.isReviewer(sid)) core.syncBackground("pull")
+        if (!localMemory) void refreshBudgets()
       }
 
       // @spec CM-TC-002 (v2: full text delivered at part end; a message
@@ -236,7 +298,10 @@ export default {
     const controller = new AbortController()
     void (async () => {
       try {
-        for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+        for await (const event of ctx.event.subscribe({
+          signal: controller.signal,
+          types: SUBSCRIBED_EVENT_TYPES,
+        })) {
           try {
             handleEvent(event)
           } catch (err) {
