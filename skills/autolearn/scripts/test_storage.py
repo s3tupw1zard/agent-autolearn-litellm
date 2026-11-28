@@ -7,6 +7,7 @@ import pytest
 
 from config import ConfigError, load_config
 from litellm_memory import LiteLLMMemoryBackend
+from litellm_skills import LiteLLMSkillsBackend
 from storage import open_memory_backend, open_skills_backend
 
 
@@ -118,9 +119,9 @@ def test_remote_selection_fails_closed_without_affecting_other_backend(tmp_path,
         assert isinstance(backend, LiteLLMMemoryBackend)
         backend.close()
     else:
-        with pytest.raises(ConfigError, match=rf"{family}.*not available yet") as error:
-            selected(config)
-        assert "storage-fake" not in str(error.value)
+        backend = selected(config)
+        assert isinstance(backend, LiteLLMSkillsBackend)
+        backend.close()
     assert not persona.exists()
     assert not (tmp_path / "skills").exists()
     assert other(config)

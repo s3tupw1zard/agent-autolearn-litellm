@@ -289,6 +289,22 @@ class LiteLLMTransport:
         with closing(chunks):
             yield (chunk for _, chunk in chunks)
 
+    def download(
+        self, path: str, *, query: Query | None = None, headers: Mapping[str, str] | None = None,
+        versioned: bool = True,
+    ) -> tuple[bytes, dict[str, object]]:
+        """GET a bounded binary response and return its body plus status/headers."""
+        meta: dict[str, object] = {}
+        chunks = self._request(
+            "GET", path, query, _request_headers(headers, None), None,
+            idempotent=None, versioned=versioned, streaming=True, meta=meta,
+        )
+        body = bytearray()
+        with closing(chunks):
+            for _, chunk in chunks:
+                body.extend(chunk)
+        return bytes(body), meta
+
     @staticmethod
     def _json_result(method: str, chunks: Generator[tuple[int, bytes], None, None]):
         with closing(chunks):
@@ -332,6 +348,7 @@ class LiteLLMTransport:
     def _request(
         self, method: str, path: str, query: Query | None, headers: dict[str, str], body: bytes | None,
         *, idempotent: bool | None, versioned: bool, streaming: bool,
+        meta: dict[str, object] | None = None,
     ) -> Generator[tuple[int, bytes], None, None]:
         if not isinstance(method, str) or method.upper() not in _METHODS:
             raise ValueError("LiteLLM request method is not supported")
@@ -361,6 +378,9 @@ class LiteLLMTransport:
                     phase = "read"
                     response = connection.getresponse()
                     status = response.status
+                    if meta is not None:
+                        meta["status"] = status
+                        meta["headers"] = {name.lower(): value for name, value in response.getheaders()}
                     if 300 <= status < 400:
                         failure = LiteLLMError(ErrorKind.REDIRECT, status=status)
                     elif 400 <= status < 600:
