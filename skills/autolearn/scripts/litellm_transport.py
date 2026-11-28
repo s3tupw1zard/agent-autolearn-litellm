@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import os
 import re
 import ssl
 import time
@@ -190,21 +191,29 @@ class LiteLLMTransport:
     """One keep-alive connection; attempts and active streams are serialized."""
 
     def __init__(
-        self, config: AutolearnConfig, *, json_limit: int = 4 * 1024 * 1024,
+        self, config: AutolearnConfig, *, key_role: str = "storage",
+        json_limit: int = 4 * 1024 * 1024,
         stream_limit: int = 16 * 1024 * 1024,
         sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time,
+        environ: Mapping[str, str] | None = None,
     ):
+        if key_role not in ("storage", "model"):
+            raise ValueError("LiteLLM credential role must be 'storage' or 'model'")
         settings = config.litellm
         origin = validate_litellm_origin(settings.base_url)
         if origin is None:
             raise ConfigError("litellm.base_url: missing proxy origin")
-        if settings.storage_key_ref is None:
-            raise ConfigError("litellm.storage_key_ref: missing storage credential reference")
+        key_ref = settings.storage_key_ref if key_role == "storage" else settings.model_key_ref
+        if key_ref is None:
+            raise ConfigError(f"litellm.{key_role}_key_ref: missing {key_role} credential reference")
         for limit in (json_limit, stream_limit):
             if type(limit) is not int or limit < 1:
                 raise ValueError("LiteLLM response limits must be positive byte counts")
         self._origin = urlsplit(origin)
-        self._key_ref = settings.storage_key_ref
+        self._key_ref = key_ref
+        self._key_role = key_role
+        self._key_label = f"litellm.{key_role}_key_ref"
+        self._environ = os.environ if environ is None else environ
         self._connect_timeout = settings.connect_timeout_seconds
         self._read_timeout = settings.read_timeout_seconds
         self._max_retries = settings.max_retries
@@ -361,9 +370,11 @@ class LiteLLMTransport:
 
         for attempt in range(1 + self._max_retries):
             with self._exclusive():
-                secret = self._key_ref.resolve()
+                secret = self._key_ref.resolve(self._environ)
                 if secret is None:
-                    raise ConfigError("litellm.storage_key_ref: storage credential is unavailable")
+                    raise ConfigError(
+                        f"{self._key_label}: {self._key_role} credential is unavailable"
+                    )
                 start = time.monotonic()
                 status = None
                 response = None
