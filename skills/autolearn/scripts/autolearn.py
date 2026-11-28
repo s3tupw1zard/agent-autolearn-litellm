@@ -7,6 +7,7 @@ Commands:
   user add/remove/list               Manage user profile
   skill create/patch/archive/list    Manage agent-created skills
   skill usage                        Show skill usage telemetry
+  skill sync                         Synchronize published skills (LiteLLM mode)
   curator run/status                 Run skill consolidation and cleanup
   search init/query/sessions/status  FTS5 full-text search over past sessions
   sync login/logout/export-key       E2E-encryption key management
@@ -88,6 +89,7 @@ from storage import (
     require_skills_backend,
 )
 from litellm_skills import SkillsHubError
+import skill_sync
 
 # Certified Procedures subsystem (outcome index + falsify + shortcuts).
 # See docs/designs/certified-procedures/LLD.md.
@@ -1282,6 +1284,22 @@ def cmd_skill_usage(args):
         print("No usage data.")
         return
     print(json.dumps(usage, indent=2))
+
+# @spec SKILL-SYNC-CLI — authorized managed-skill synchronization (A10).
+def cmd_skill_sync(args):
+    paths = skill_sync.SyncPaths.for_persona(ACTIVE_PERSONA_DIR, AGENTS_SKILLS_DIR)
+    report = skill_sync.run_sync_locked(
+        backend_config(),
+        paths,
+        persona=ACTIVE_PERSONA,
+        project=memory_project(),
+        allow=args.allow or (),
+        dry_run=args.dry_run,
+        offline=args.offline,
+    )
+    print(skill_sync.render_report(report, as_json=args.json))
+    if report.exit_code:
+        sys.exit(report.exit_code)
 
 
 # @spec SM-LC-001, SM-LC-002, SM-LC-003, SM-LC-004
@@ -2563,6 +2581,11 @@ def main():
     sk_archive.add_argument("name", help="Skill name")
     sk_sub.add_parser("list", help="List all agent-created skills")
     sk_sub.add_parser("usage", help="Show usage telemetry")
+    sk_sync = sk_sub.add_parser("sync", help="Synchronize authorized published skills (LiteLLM mode)")
+    sk_sync.add_argument("--dry-run", action="store_true", help="Report planned changes without writing")
+    sk_sync.add_argument("--json", action="store_true", help="Emit the report as JSON")
+    sk_sync.add_argument("--offline", action="store_true", help="Use the last good local state without hub access")
+    sk_sync.add_argument("--allow", action="append", default=[], metavar="NAME", help="Allowlist a published skill for this project")
 
     cur = sub.add_parser("curator", help="Skill lifecycle management", parents=[persona_parent])
     cur_sub = cur.add_subparsers(dest="subcommand")
@@ -2730,6 +2753,7 @@ def main():
             "archive": cmd_skill_archive,
             "list": cmd_skill_list,
             "usage": cmd_skill_usage,
+            "sync": cmd_skill_sync,
         },
         "curator": {
             "run": cmd_curator_run,
