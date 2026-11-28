@@ -139,18 +139,23 @@ sync are shared and unchanged.
 
 ## A14 handoff
 
-1. Add per-session/per-day accounting for reviewed slices to the existing
-   observation log, and decide whether the current daily review cap should be
-   split per project/location.
-2. The buffer is bounded by message count and character truncation
-   (1000 user / 2000 assistant), not tokens. A14 should add a byte/token
-   ceiling before any central memory or review payload leaves the machine.
-3. Keep `$AUTOLEARN_HOME/.v2-lifecycle.json` and `.v2-recall.json` local:
-   they contain session IDs, section sequences and content hashes, not
-   transcripts. Confirm they stay outside the encrypted-sync whitelist.
-4. A14 can narrow `event.subscribe` to the explicit type list used by the
-   shell (the runtime supports `{types}` and warns on unknown ones), which
-   reduces replay volume without changing behavior.
+Status after A14: items 1–4 are implemented; item 5 remains staging work.
+
+1. Per-session/per-day slice accounting is in the local `.review_ledger.jsonl`
+   (project, hashed location, message/byte/token counts, UTC day). The daily
+   cap is global plus a per-location cap in LiteLLM mode; local mode keeps the
+   global-only cap.
+2. The buffer now has an optional UTF-8 byte ceiling
+   (`maxConversationBytes`, derived from `max_review_tokens × 4` in LiteLLM
+   mode). The oldest turns are dropped before the prompt is built, and the
+   review prompt itself is truncated to the same ceiling with the newest turns
+   kept.
+3. `.v2-lifecycle.json` and `.v2-recall.json` are in
+   `autolearn.LOCAL_ONLY_FILES`; `sync_files()` fails closed if that set ever
+   overlaps `SYNC_FILES`, so neither can enter the encrypted sync.
+4. The shell subscribes with an explicit `SUBSCRIBED_EVENT_TYPES` list
+   covering only the session/execution types the lifecycle handles.
 5. Verify the real event envelope (`durable.seq`, ordering, V1-compat vs
    native `session.created`) in staging and turn the synthetic assumptions
-   into fixtures.
+   into fixtures. Also confirm the live budget refresh cadence (A14 refreshes
+   asynchronously at session creation and after a spawn).

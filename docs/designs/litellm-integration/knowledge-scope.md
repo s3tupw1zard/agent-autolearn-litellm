@@ -175,7 +175,9 @@ confirmed against a running proxy.
   routing and curator reinforcement consumption in remote mode remain open;
   curator `run` stays local-only.
 - **A14**: privacy budgets; raw conversation-derived content never goes
-  central.
+  central. Review/central payloads are byte-bounded, central memory writes are
+  sanitized, audit files are local and 0600, and V2 state/ledger are excluded
+  from encrypted sync; see [A14 efficiency and privacy](efficiency.md).
 - **A11/A15**: `retention.py:165–187` still defines a module-level
   `registry_for` that builds a local `MemoryRegistry` for the `cmd_retention_*`
   helpers. The CLI does not use them (it wires `memory_registry()` at

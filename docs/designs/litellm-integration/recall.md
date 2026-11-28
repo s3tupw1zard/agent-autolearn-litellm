@@ -32,7 +32,9 @@ entries must fit too. Oversized entries are skipped. Text over 4,096 input
 characters is not projected into the snapshot. The block is explicitly
 untrusted; each entry is a JSON string with escaped backticks. Controls,
 recognizable URLs and path forms, common secret formats, and the active
-storage credential are removed from the projection before caching or injection.
+storage credential are removed from the projection before caching or injection
+by the shared `privacy.py` sanitizer (A14). The same marker constants are used
+for memory and skills, so no second untrusted banner exists.
 This is best-effort text redaction; arbitrary unlabeled secrets cannot be
 reliably recognized, and fencing does not guarantee model compliance.
 

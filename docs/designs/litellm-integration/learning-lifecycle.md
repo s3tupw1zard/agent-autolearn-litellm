@@ -37,8 +37,12 @@ is left open. Skill lifecycle mutations are still available in LiteLLM mode via
 | Auto-promotion after falsification | proposal `verified: true` | `promote_proposals` |
 | Skills created per review | 1 (reviewer hard gate) | `references/reviewer.md` Step 7 |
 | Skills created per promotion run | `budgets.max_skill_changes_per_review`, default 1, allowed 0–1 | `promote_proposals` in LiteLLM skills mode only |
-| Review trigger | 5 turns (`budgets.review_threshold`) | Plugin/reviewer trigger, unchanged |
-| Reviews per day | 60 (`budgets.max_reviews_per_day`) | Existing budget checks, unchanged |
+| Review trigger | 5 turns local / 10 turns LiteLLM (`budgets.review_threshold`) | Plugin/reviewer trigger; legacy flat config values still win |
+| Reviews per day | 60 local / 20 LiteLLM (`budgets.max_reviews_per_day`) | JS throttle from review files; global in both modes |
+| Reviews per location per day | off local / 10 LiteLLM (`budgets.max_reviews_per_day_per_project`) | JS throttle from the local review ledger (UTC day) |
+| Parallel reviews | off local / 1 LiteLLM (`budgets.max_concurrent_reviews`) | Atomic slot directory before spawn |
+| Review prompt size | 6000 tokens ≈ 24 KB (`budgets.max_review_tokens`) | UTF-8 byte ceiling; oldest turns dropped first |
+| Central memory record | 1500 tokens ≈ 6 KB (`budgets.max_record_tokens`) | UTF-8 byte ceiling before `/v1/memory`; oversized input rejected |
 
 The two “one skill” limits are different. The reviewer gate limits an agent
 review; the promotion cap limits a single `proposals scan` / curator-style run,
