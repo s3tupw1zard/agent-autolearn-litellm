@@ -18,6 +18,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from privacy import chmod_private, sanitize
+
 RECURRENCE_MIN_SESSIONS = 3
 DECISIONS_FILE = "learning-decisions.jsonl"
 MAX_SIGNAL_CHARS = 500
@@ -89,8 +91,13 @@ def append_decision(persona_dir: Path, record: dict, *, source: str, skill: str 
         "source": source,
         **record,
     }
+    # The audit trail is local, but it must not copy secrets, URLs or paths.
+    for field in ("signal", "benefit", "rationale"):
+        if isinstance(entry.get(field), str):
+            entry[field] = sanitize(entry[field])[:MAX_SIGNAL_CHARS]
     if skill:
         entry["skill"] = skill
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n")
+    chmod_private(path)
     return path

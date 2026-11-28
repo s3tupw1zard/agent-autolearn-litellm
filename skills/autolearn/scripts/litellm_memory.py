@@ -12,6 +12,7 @@ from hashlib import sha256
 from config import AutolearnConfig, ConfigError
 from litellm_transport import ErrorKind, LiteLLMError, LiteLLMTransport
 from memory_queue import MemoryQueue, QueuedWriteError, is_temporary
+from privacy import sanitize, truncate_utf8, utf8_len
 from registry import new_record, slugify_text, today
 
 
@@ -176,6 +177,9 @@ class LiteLLMMemoryBackend:
         self._key_ref = config.litellm.storage_key_ref
         self._origin = config.litellm.base_url
         self._queue_target = _digest([self._origin, self._mode, self._persona, self._project])
+        # Bottleneck for every central write: one record's free text may not
+        # exceed the configured token budget (tokens are enforced as UTF-8 bytes).
+        self._record_bytes = max(1, config.budgets.max_record_tokens) * 4
 
     def close(self) -> None:
         self._transport.close()
@@ -378,8 +382,48 @@ class LiteLLMMemoryBackend:
         record = self.get(slugify_text(text))
         return record if record is not None and record["text"].strip() == text.strip() else None
 
-    @staticmethod
-    def _create_body(scope: _Scope, key: str, value: str, data: dict) -> dict:
+    def _clean_record(self, record: dict) -> dict:
+        """Remove secrets, URLs and paths from central free text and topics.
+
+        Raises RecordError when the caller-supplied text already exceeds the
+        configured record byte budget: silently shrinking an oversized
+        capture would hide a caller bug. Sanitization only removes content,
+        so the written value always fits afterwards.
+        """
+        result = dict(record)
+        text = result.get("text")
+        if isinstance(text, str):
+            if utf8_len(text) > self._record_bytes:
+                raise RecordError("LiteLLM memory: record text exceeds the byte limit")
+            result["text"] = sanitize(text, collapse=False)
+        topics = result.get("topics")
+        if isinstance(topics, list):
+            result["topics"] = [
+                sanitize(topic, collapse=False) if isinstance(topic, str) else topic
+                for topic in topics
+            ]
+        fields = result.get("fields")
+        if isinstance(fields, dict):
+            cleaned_fields = {}
+            for name, entry in fields.items():
+                if isinstance(entry, dict) and name in ("text", "topics"):
+                    value = entry.get("value")
+                    if isinstance(value, str) and name == "text":
+                        if utf8_len(value) > self._record_bytes:
+                            raise RecordError("LiteLLM memory: record text exceeds the byte limit")
+                        entry = {**entry, "value": sanitize(value, collapse=False)}
+                    elif isinstance(value, list) and name == "topics":
+                        entry = {**entry, "value": [
+                            sanitize(item, collapse=False) if isinstance(item, str) else item
+                            for item in value
+                        ]}
+                cleaned_fields[name] = entry
+            result["fields"] = cleaned_fields
+        return result
+
+    def _create_body(self, scope: _Scope, key: str, value: str, data: dict) -> dict:
+        if utf8_len(value) > self._record_bytes:
+            raise RecordError("LiteLLM memory: record text exceeds the byte limit")
         body = {
             "key": key, "value": value, "metadata": {"schema_version": 1, "record": data},
             "user_id": scope.user, "team_id": scope.team,
@@ -389,6 +433,9 @@ class LiteLLMMemoryBackend:
         return body
 
     def _create(self, scope: _Scope, key: str, value: str, data: dict) -> tuple[_Row, bool]:
+        data = self._clean_record(data)
+        if isinstance(data.get("text"), str):
+            value = data["text"]
         body = self._create_body(scope, key, value, data)
         try:
             wire = self._request("POST", _MEMORY, body=body, idempotent=True)
@@ -492,6 +539,7 @@ class LiteLLMMemoryBackend:
     def import_record(self, record: dict, *, dry_run: bool = False) -> str:
         """Import a materialized registry record without merging into an occupied key."""
         scope = self._scope()
+        record = self._clean_record(record)
         key, value = self._record_address(scope, record)
         record = self._labeled(record)
         canonical = _json(record)
@@ -517,7 +565,7 @@ class LiteLLMMemoryBackend:
 
     def add(self, text: str, type: str = "memory", pinned: bool = False,
             topics: list[str] | None = None) -> dict:
-        record = new_record(text, type, pinned=pinned, topics=topics)
+        record = self._clean_record(new_record(text, type, pinned=pinned, topics=topics))
         scope = None
         try:
             scope = self._scope()
