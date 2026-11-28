@@ -197,7 +197,8 @@ def _number(value, field_name: str, lower: int | float, upper: int | float, *, k
     return kind(value)
 
 
-def _base_url(value) -> str | None:
+def validate_litellm_origin(value) -> str | None:
+    """Return a canonical proxy origin, or None for an unset origin."""
     if value is None:
         return None
     error = "litellm.base_url: expected an HTTPS origin (HTTP only for loopback)"
@@ -316,7 +317,7 @@ def load_config(
         ),
         skills=SkillsConfig(backend=_choice(skills["backend"], "skills.backend", ("local", "litellm"))),
         litellm=LiteLLMConfig(
-            base_url=_base_url(proxy["base_url"]),
+            base_url=validate_litellm_origin(proxy["base_url"]),
             storage_key_ref=_secret_ref(proxy["storage_key_ref"], "storage"),
             model_key_ref=_secret_ref(proxy["model_key_ref"], "model"),
             connect_timeout_seconds=_number(
