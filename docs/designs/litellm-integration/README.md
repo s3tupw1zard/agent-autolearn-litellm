@@ -92,12 +92,12 @@ Ranges above identify behavior. The compact index below also flags reads, file p
 
 ## Verification
 
-All tracked suites were run; no Convex test runner is declared (`sync-convex/package.json:5–8`). Python and sync-server Bash commands below were run against identical source copies in scratch to keep dependencies, cache and test fixtures out of the checkout; Bun was made available on `PATH` for Python sync E2E.
+Local test baseline with Node.js and `uv` available and no `bun` on `PATH`. No Convex test runner is declared (`sync-convex/package.json:5–8`).
 
-| Runner | Command (from the source checkout or its scratch copy) | Result |
+| Runner | Command (from the repository root unless noted) | Result |
 |---|---|---|
-| Python | `uv run --no-project --with pytest --with pyyaml --with python-slugify --with cryptography --with keyring --with keyrings.alt --with requests --with flask pytest -q skills/autolearn/scripts` | 162 passed (38.20 s), including sync E2E |
+| Python | `uv run --no-project --with pytest --with pyyaml --with python-slugify --with cryptography --with keyring --with keyrings.alt --with requests --with flask pytest -q skills/autolearn/scripts` | 156 passed, 6 sync E2E setup errors. The fixture in [`test_sync_e2e.py:69–80`](../../../skills/autolearn/scripts/test_sync_e2e.py#L69-L80) raises `FileNotFoundError` at `subprocess.Popen(["bun", ...])`; none of the six test bodies ran. |
 | Shared plugin | `node plugin/test_curator_trigger.mjs` | 40 passed |
-| Fastify/Bun | From `sync-server/`: `bun install --frozen-lockfile` then `bun test` (Bun 1.4.5) | 11 passed |
+| Fastify/Bun | From `sync-server/`: `bun install --frozen-lockfile` then `bun test` | 11 tests not run because `bun` is unavailable. |
 
-Total: **213 passed**. The source-pin review is distinct from production verification; authenticated live calls, deployed settings and production account behavior remain open.
+The source-pin review is distinct from production verification; authenticated live calls, deployed settings and production account behavior remain open.
