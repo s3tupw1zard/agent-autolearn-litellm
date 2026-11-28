@@ -431,10 +431,22 @@ class Approver:
                 return decision("would_approve", (), digest)
 
             try:
-                admin_hub().approve(submission_id, revision)
+                outcome = admin_hub().approve(submission_id, revision)
             except ConflictError:
                 self._reload_quietly(hub, submission_id)
                 return decision("conflict", ("stale_revision",), digest)
+
+            if outcome.submission.get("skill_name") != name:
+                return decision("error", ("unverified_approval",), digest)
+            verified = outcome.skill
+            if verified is None or verified.get("created_by") != "autolearn":
+                verified = hub.get_skill(name)
+            if (
+                verified is None
+                or verified.get("name") != name
+                or verified.get("created_by") != "autolearn"
+            ):
+                return decision("error", ("unverified_approval",), digest)
 
             self.state.record_submission(
                 submission_id, revision, digest, "approved", ()

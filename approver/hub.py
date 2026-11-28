@@ -230,17 +230,15 @@ class SkillsHub:
         if submission.get("status") != "approved":
             raise ProtocolError("approve response submission is not approved")
         skill = data.get("skill")
-        if skill is not None and not isinstance(skill, dict):
-            raise ProtocolError("approve response skill is not an object")
-        if skill is None or "created_by" not in skill:
-            fetched = self.get_skill(submission["skill_name"])
-            if fetched is None:
-                raise ProtocolError("approved skill is not visible")
-            skill = fetched
-        if skill.get("name") != submission["skill_name"]:
-            raise ProtocolError("approved skill name does not match the submission")
-        if skill.get("created_by") != "autolearn":
-            raise ProtocolError("approved skill is not managed by autolearn")
+        if skill is not None:
+            if not isinstance(skill, dict):
+                raise ProtocolError("approve response skill is not an object")
+            if skill.get("name") != submission["skill_name"]:
+                raise ProtocolError("approved skill name does not match the submission")
+            if "created_by" in skill and skill.get("created_by") != "autolearn":
+                raise ProtocolError("approved skill is not managed by autolearn")
+        # A read for verification must use the submitter identity.  The
+        # service performs it when this response does not carry a skill.
         return ReviewOutcome(action="approved", submission=submission, skill=skill)
 
     def reject(self, submission_id: str, revision: int, reason: str | None = None) -> ReviewOutcome:
