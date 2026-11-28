@@ -42,6 +42,7 @@ the consumers of the flat file.
 | --- | --- | --- |
 | `memory.backend`, `skills.backend` | `local` (each) | `local`, `litellm`; independent choices |
 | `memory.scope` | `user` | `user`, `team`; actual authorization remains server-side |
+| `memory.conflict_strategy` | `immutable_events` | The declared strategy for remote memory is immutable learning events plus deterministic consolidation. A04 implements it; A02 has no event writes or consolidation. |
 | `litellm.base_url` | unset | Proxy origin: HTTPS or loopback HTTP; no userinfo, API path, query or fragment |
 | `litellm.storage_key_ref`, `litellm.model_key_ref` | unset (each) | Separate role-specific `env:` references; see below |
 | `litellm.connect_timeout_seconds` | `5` | Number, `0.1`–`60` |
@@ -60,7 +61,7 @@ the consumers of the flat file.
 For example:
 
 ```yaml
-memory: {backend: local, scope: user}
+memory: {backend: local, scope: user, conflict_strategy: immutable_events}
 skills: {backend: local}
 litellm:
   base_url: https://proxy.example
@@ -84,3 +85,48 @@ variable and returns a redacted credential wrapper or `None` if unset or
 unusable. It does not read unrelated/master/provider variables. Resolve only
 the required role at the point of use and keep the credential out of reviewer
 subprocess environments, tracebacks, logs and serialized config.
+
+Skill approval belongs to the isolated A09 auto-approver, with its own admin
+key. The agent configuration has no approval setting and receives no admin
+key.
+
+## Storage interfaces and remaining direct paths
+
+`skills/autolearn/scripts/storage.py` defines independent `MemoryBackend` and
+`SkillsBackend` interfaces. The local memory adapter is the existing
+`MemoryRegistry` (`memories.jsonl`, including profile entries), with its
+existing record format and lazy legacy read. The skill adapter covers
+`SKILL.md`, archive moves and `.usage.json`. CLI commands still own Markdown
+templates and patching, discovery links, wiki/provenance and usage counters.
+
+- `autolearn memory`, `user`, `retention` and `topics scan` require the
+  selected Memory backend; `autolearn skill` requires the selected Skills
+  backend, as does `curator status`. The CLI Inspector and `curator run`
+  require both to be local.
+  These checks happen before store initialization. A selected `litellm`
+  backend without a usable storage key reports “not configured”; with a key
+  and URL it reports “not available yet”. The model key is never a substitute.
+- The standalone composer, retention, topic scanner and Inspector still
+  open local files directly. Inspector actions and usage reads also use
+  direct paths internally. Context Markdown, topic candidate files and
+  Inspector-derived views are local artifacts.
+- The curator's usage repair, promotion/pruning, standalone falsification,
+  wiki backfill and discovery bookkeeping still touch the local skill tree.
+  The reviewer uses the existing CLI for ordinary memory/skill operations
+  but can edit wiki/rules directly. The plugin/wrapper retain flat config
+  and local store bootstrap, rendered-context and observation paths.
+- Legacy encrypted sync (`sync.yaml`) still has separate credentials and
+  reads/writes the local persona snapshot directly. It is not a fallback for
+  a selected LiteLLM backend. These paths need an ownership/cutover decision
+  before remote storage can be enabled.
+
+## A03 transport handoff
+
+Use the validated proxy origin, per-role `SecretRef` and bounded settings from
+`config.py` with the pinned [1.111.0 contracts](contracts.md). Verify scoped
+route grants and response schemas, bound response sizes and timeouts, prevent
+credential forwarding on redirects, and test bounded, operation-specific
+retries (including `429`/`Retry-After`) with synthetic credentials and a fake
+transport. Gate activation on proven deployment permissions and the separate
+storage/legacy-sync ownership decision. A04 owns event persistence and
+consolidation; A09 owns the isolated approval service.

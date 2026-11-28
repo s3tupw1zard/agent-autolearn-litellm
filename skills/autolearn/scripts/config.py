@@ -56,6 +56,7 @@ class SecretRef:
 class MemoryConfig:
     backend: Backend = "local"
     scope: Literal["user", "team"] = "user"
+    conflict_strategy: Literal["immutable_events"] = "immutable_events"
 
 
 @dataclass(frozen=True)
@@ -309,6 +310,9 @@ def load_config(
         memory=MemoryConfig(
             backend=_choice(memory["backend"], "memory.backend", ("local", "litellm")),
             scope=_choice(memory["scope"], "memory.scope", ("user", "team")),
+            conflict_strategy=_choice(
+                memory["conflict_strategy"], "memory.conflict_strategy", ("immutable_events",),
+            ),
         ),
         skills=SkillsConfig(backend=_choice(skills["backend"], "skills.backend", ("local", "litellm"))),
         litellm=LiteLLMConfig(

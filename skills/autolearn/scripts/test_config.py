@@ -15,6 +15,7 @@ def test_local_defaults_do_not_create_files(tmp_path):
     config = load_config(home, environ={})
     assert (config.memory.backend, config.skills.backend) == ("local", "local")
     assert config.memory.scope == "user"
+    assert config.memory.conflict_strategy == "immutable_events"
     assert config.litellm.base_url is None
     assert (config.litellm.storage_key_ref, config.litellm.model_key_ref) == (None, None)
     assert config.litellm.connect_timeout_seconds == 5
@@ -38,7 +39,7 @@ def test_precedence_and_legacy_flat_keys(tmp_path):
         encoding="utf-8",
     )
     write_config(tmp_path, """
-memory: {backend: litellm, scope: team}
+memory: {backend: litellm, scope: team, conflict_strategy: immutable_events}
 budgets: {context_budget_chars: 2700}
 litellm: {base_url: 'https://proxy.example/'}
 identity:
@@ -58,6 +59,7 @@ identity:
     )
     assert config.memory.backend == "local"
     assert config.memory.scope == "team"
+    assert config.memory.conflict_strategy == "immutable_events"
     assert config.litellm.base_url == "https://other.example"
     assert config.litellm.storage_key_ref is None
     assert config.budgets.context_budget_chars == 2700
@@ -81,6 +83,7 @@ def test_legacy_values_outside_the_typed_schema_do_not_block_local_calls(tmp_pat
 @pytest.mark.parametrize(("text", "field"), [
     ("memory: {backend: unknown}", "memory.backend"),
     ("memory: {scope: public}", "memory.scope"),
+    ("memory: {conflict_strategy: last_writer_wins}", "memory.conflict_strategy"),
     ("skills: {backend: false}", "skills.backend"),
     ("budgets: {review_threshold: true}", "budgets.review_threshold"),
     ("budgets: {review_threshold: '5'}", "budgets.review_threshold"),
