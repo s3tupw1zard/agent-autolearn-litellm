@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -119,11 +120,12 @@ def _require_storage_settings(config: AutolearnConfig, family: str) -> None:
 
 def open_memory_backend(
     config: AutolearnConfig, persona_dir: Path, *, project: str = "global",
+    on_write: Callable[[], None] | None = None,
 ) -> MemoryBackend:
     if config.memory.backend == "local":
         return MemoryRegistry(persona_dir)
     _require_storage_settings(config, "memory")
-    return LiteLLMMemoryBackend(config, Path(persona_dir).name, project)
+    return LiteLLMMemoryBackend(config, Path(persona_dir).name, project, on_write=on_write)
 
 
 def open_skills_backend(

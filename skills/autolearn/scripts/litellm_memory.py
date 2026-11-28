@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import time
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 
@@ -17,6 +19,7 @@ _PAGE_SIZE = 16
 _MAX_PAGES = 65
 _MAX_ROWS = 1_024
 _MAX_REQUEST_BYTES = 64 * 1024
+_RECALL_MAX_PAGES = 16
 _MUTABLE = frozenset({
     "pinned", "status", "evicted_at", "reinforcements", "last_reinforced",
     "reinforced_at", "reinforced_count", "reinforcement_count", "retention", "retention_score",
@@ -66,6 +69,7 @@ class _Record(dict):
 class _Scope:
     user: str
     team: str | None
+    project: str
     prefix: str
 
     def includes(self, row: dict) -> bool:
@@ -150,7 +154,10 @@ def _consolidate(base: _Row, events: list[_Row]) -> _State:
 class LiteLLMMemoryBackend:
     """One immutable base row per memory and one row per learning event."""
 
-    def __init__(self, config: AutolearnConfig, persona: str, project: str = "global"):
+    def __init__(
+        self, config: AutolearnConfig, persona: str, project: str = "global",
+        *, on_write: Callable[[], None] | None = None, deadline: float | None = None,
+    ):
         if not _text(persona) or not _text(project):
             raise ConfigError("memory identity: expected non-empty persona and project labels")
         mapped_persona = config.identity.projects.get(project)
@@ -158,7 +165,10 @@ class LiteLLMMemoryBackend:
             raise ConfigError("memory identity: project does not map to the selected persona")
         self._persona = config.identity.personas.get(persona, persona)
         self._project = project
+        self.recall_global = project != "global" and config.identity.projects.get("global", persona) == persona
         self._mode = config.memory.scope
+        self._on_write = on_write
+        self._deadline = deadline
         self._transport = LiteLLMTransport(config)
 
     def close(self) -> None:
@@ -177,17 +187,27 @@ class LiteLLMMemoryBackend:
             raise ConfigError("memory.scope team: storage key must be bound to a team")
         principal = _digest([self._mode, team if team is not None else user])
         prefix = f"v1/{principal}/{_digest(self._persona)}/{_digest(self._project)}/mem/"
-        return _Scope(user, team, prefix)
+        return _Scope(user, team, self._project, prefix)
 
-    def _request(self, *args, **kwargs):
+    def _check_deadline(self) -> None:
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            raise LiteLLMError(ErrorKind.TIMEOUT)
+
+    def _request(self, method, *args, **kwargs):
+        self._check_deadline()
+        mutation = self._on_write if method in ("POST", "DELETE") else None
         try:
-            return self._transport.request_json(*args, **kwargs)
+            return self._transport.request_json(method, *args, **kwargs)
         except LiteLLMError as error:
             # The upstream may put private data even in nominal error-code fields.
             sanitized = LiteLLMError(
                 error.kind, status=error.status, phase=error.phase,
                 retryable=error.retryable, retry_after=error.retry_after,
             )
+        finally:
+            # A timeout or invalid response can follow a committed mutation.
+            if mutation is not None:
+                mutation()
         raise sanitized
 
     @staticmethod
@@ -196,10 +216,10 @@ class LiteLLMMemoryBackend:
             raise RecordError("LiteLLM memory: expected a non-empty record ID")
         return scope.prefix + _digest(id)
 
-    def _matches_namespace(self, record: dict) -> bool:
+    def _matches_namespace(self, record: dict, project: str) -> bool:
         return (
             record.get("persona", self._persona) == self._persona
-            and record.get("project", self._project) == self._project
+            and record.get("project", project) == project
         )
 
     def _decode(self, wire, scope: _Scope, prefix: str) -> _Row | None:
@@ -222,7 +242,7 @@ class LiteLLMMemoryBackend:
         if "/evt/" in key:
             if key != f"{base_key}/evt/{_digest(data)}" or value != "" or not self._valid_event(data):
                 raise LiteLLMError(ErrorKind.PROTOCOL)
-        elif key != base_key or not self._matches_namespace(data):
+        elif key != base_key or not self._matches_namespace(data, scope.project):
             return None
         elif data.get("text") != value:
             raise LiteLLMError(ErrorKind.PROTOCOL)
@@ -262,14 +282,16 @@ class LiteLLMMemoryBackend:
             return row if row is not None and row.key == key else None
         raise ConflictError()
 
-    def _rows(self, scope: _Scope, prefix: str) -> dict[str, _Row]:
+    def _rows(self, scope: _Scope, prefix: str, *, max_pages: int = _MAX_PAGES) -> dict[str, _Row]:
         rows = {}
         fetched = 0
+        self._check_deadline()
         try:
             for page in self._transport.iter_pages(
                 _MEMORY, items_key="memories", query={"key_prefix": prefix},
-                page_size=_PAGE_SIZE, max_pages=_MAX_PAGES,
+                page_size=_PAGE_SIZE, max_pages=max_pages,
             ):
+                self._check_deadline()
                 fetched += len(page)
                 if fetched > _MAX_ROWS:
                     raise LiteLLMError(ErrorKind.PAGINATION_LIMIT)
@@ -287,6 +309,7 @@ class LiteLLMMemoryBackend:
                 retryable=error.retryable, retry_after=error.retry_after,
             )
         else:
+            self._check_deadline()
             return rows
         raise sanitized
 
@@ -301,17 +324,42 @@ class LiteLLMMemoryBackend:
         # Team visibility does not confer write authority on a teammate's entity.
         return [row for row in rows if row.owner == base.owner]
 
-    def load(self) -> list[dict]:
-        scope = self._scope()
-        rows = self._rows(scope, scope.prefix)
+    def _collection(self, scope: _Scope, *, max_pages: int = _MAX_PAGES):
+        rows = self._rows(scope, scope.prefix, max_pages=max_pages)
         events = defaultdict(list)
         for key, row in rows.items():
             if "/evt/" in key:
                 events[key.split("/evt/", 1)[0]].append(row)
-        return [
-            _consolidate(row, self._events(row, events[key])).record
-            for key, row in sorted(rows.items()) if "/evt/" not in key
-        ]
+        for key, row in sorted(rows.items()):
+            if "/evt/" not in key:
+                yield _consolidate(row, self._events(row, events[key])).record, row.owner
+
+    def load(self) -> list[dict]:
+        return [record for record, _ in self._collection(self._scope())]
+
+    def recall(self) -> list[tuple[str, dict]]:
+        """Read the selected project and persona-global lane under one verified scope."""
+        scope = self._scope()
+        scopes = [scope]
+        if self.recall_global:
+            prefix = scope.prefix.rsplit("/", 3)[0] + f"/{_digest('global')}/mem/"
+            scopes.append(_Scope(scope.user, scope.team, "global", prefix))
+        records = []
+        for lane in scopes:
+            for record, owner in self._collection(lane, max_pages=_RECALL_MAX_PAGES):
+                self._check_deadline()
+                if record.get("status") != "active" or not self._matches_namespace(record, lane.project):
+                    continue
+                if lane.project != "global":
+                    category = "project"
+                elif record.get("type") == "user":
+                    if owner != scope.user:
+                        continue
+                    category = "preferences"
+                else:
+                    category = "persona" if record.get("type") == "memory" else "other"
+                records.append((category, record))
+        return records
 
     def load_active(self) -> list[dict]:
         return [record for record in self.load() if record.get("status") == "active"]
@@ -351,7 +399,7 @@ class LiteLLMMemoryBackend:
         return row
 
     def _create_record(self, scope: _Scope, record: dict) -> _Record:
-        if not isinstance(record.get("text"), str) or not self._matches_namespace(record):
+        if not isinstance(record.get("text"), str) or not self._matches_namespace(record, scope.project):
             raise RecordError("LiteLLM memory: invalid record text or namespace")
         row = self._create(scope, self._key(scope, record.get("id")), record["text"], record)
         return _Record(row.data, row.generation)

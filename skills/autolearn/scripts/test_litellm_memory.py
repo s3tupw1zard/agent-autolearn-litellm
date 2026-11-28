@@ -403,6 +403,7 @@ def test_cli_uses_project_scope_without_local_initialization(make_backend, tmp_p
         env = dict(os.environ, HOME=str(tmp_path), AUTOLEARN_HOME=str(tmp_path),
                    AGENT_PROJECT_NAME=project, AUTOLEARN_MEMORY_BACKEND="litellm",
                    AUTOLEARN_LITELLM_BASE_URL=f"http://127.0.0.1:{proxy.server_port}",
+                   AUTOLEARN_LITELLM_MAX_RETRIES="0",
                    AUTOLEARN_LITELLM_STORAGE_KEY_REF=f"env:{KEY_ENV}")
         return subprocess.run([sys.executable, str(Path(__file__).with_name("autolearn.py")), *args],
                               env=env, capture_output=True, text=True, check=False)
@@ -411,9 +412,33 @@ def test_cli_uses_project_scope_without_local_initialization(make_backend, tmp_p
     assert result.returncode == 0, result.stderr
     assert "Project rule" in run("memory", "list").stdout
     assert run("memory", "list", project="other").stdout == "Memory is empty.\n"
-    for args in (("memory", "compose"), ("topics", "scan")):
-        result = run(*args)
-        assert result.returncode == 1
-        assert "requires the local memory backend" in result.stderr
+    result = run("memory", "compose")
+    assert result.returncode == 0, result.stderr
+    assert "Project rule" in result.stdout
+    result = run("topics", "scan")
+    assert result.returncode == 1
+    assert "requires the local memory backend" in result.stderr
     assert [path.name for path in tmp_path.iterdir()] == ["memory.md"]
     assert (tmp_path / "memory.md").read_text() == "- Local only, keep untouched\n"
+
+    def compose():
+        return run("memory", "compose", "--session", "session-a")
+
+    first = compose()
+    assert first.returncode == 0, first.stderr
+    proxy.calls.clear()
+    assert compose().stdout == first.stdout
+    assert proxy.calls == []
+    result = run("memory", "add", "Changed project rule")
+    assert result.returncode == 0, result.stderr
+    proxy.calls.clear()
+    assert "Changed project rule" in compose().stdout
+    assert len(proxy.calls) == 4
+
+    proxy.replies.append(("POST", "/v1/memory", 503, True))
+    assert run("memory", "add", "Ambiguous project write").returncode == 1
+    proxy.calls.clear()
+    assert "Ambiguous project write" in compose().stdout
+    assert len(proxy.calls) == 4
+    assert (tmp_path / ".recall").stat().st_mode & 0o777 == 0o700
+    assert (tmp_path / ".recall" / "snapshots.sqlite3").stat().st_mode & 0o777 == 0o600

@@ -70,6 +70,8 @@ import inspector_server
 from config import AutolearnConfig, ConfigError, load_config as load_backend_config
 from litellm_memory import RecordError
 from litellm_transport import LiteLLMError
+from recall import STALE_NOTICE, compose_remote
+from recall_cache import RecallCache
 from storage import (
     LocalSkillsBackend,
     MemoryBackend,
@@ -724,6 +726,7 @@ def memory_registry(*, initialize=False, local_only=False) -> MemoryBackend:
         ensure_dirs()
     return open_memory_backend(
         config, ACTIVE_PERSONA_DIR, project=os.environ.get("AGENT_PROJECT_NAME", "global"),
+        on_write=RecallCache(DATA_HOME).invalidate if config.memory.backend == "litellm" else None,
     )
 
 
@@ -868,8 +871,29 @@ def cmd_retention_evict(args):
 
 # @spec MI-CMP-001
 def cmd_memory_compose(args):
+    config = backend_config()
+    if args.backend_only:
+        print(config.memory.backend)
+        return
+    context = sys.stdin.read(8192) if args.context_stdin else args.context or ""
+    if config.memory.backend == "litellm":
+        if args.session is not None and not 1 <= len(args.session) <= 256:
+            raise ConfigError("memory compose: session identifier must contain 1–256 characters")
+        try:
+            md, stale = compose_remote(
+                config, DATA_HOME, ACTIVE_PERSONA_DIR.name,
+                os.environ.get("AGENT_PROJECT_NAME", "global"), args.session, context,
+            )
+        except (OSError, sqlite3.Error):
+            raise ConfigError("memory recall cache unavailable") from None
+        if stale:
+            print(STALE_NOTICE, file=sys.stderr)
+        sys.stdout.write(md)
+        return
+    if args.context_stdin or args.session:
+        raise ConfigError("memory compose: session recall requires the LiteLLM backend")
     reg = memory_registry(local_only=True)
-    ctx = composer.tokens(args.context) if getattr(args, "context", None) else set()
+    ctx = composer.tokens(context) if context else set()
     md = composer.compose(reg, ctx)
     out = ACTIVE_PERSONA_DIR / "memory.context.md"
     tmp = out.with_suffix(out.suffix + f".{os.getpid()}.tmp")
@@ -2355,8 +2379,12 @@ def main():
     mem_strength.add_argument("keyword", help="Keyword matching the entry to strengthen")
     mem_weaken = mem_sub.add_parser("weaken", help="Reduce reinforcement on a memory")
     mem_weaken.add_argument("keyword", help="Keyword matching the entry to weaken")
-    mem_compose = mem_sub.add_parser("compose", help="Generate memory.context.md from the registry")
-    mem_compose.add_argument("--context", default=None, help="Session context text for relevance ranking")
+    mem_compose = mem_sub.add_parser("compose", help="Compose local or LiteLLM memory context")
+    mem_context = mem_compose.add_mutually_exclusive_group()
+    mem_context.add_argument("--context", help="Session context text for relevance ranking")
+    mem_context.add_argument("--context-stdin", action="store_true", help=argparse.SUPPRESS)
+    mem_compose.add_argument("--session", help="Session identifier for the LiteLLM snapshot")
+    mem_compose.add_argument("--backend-only", action="store_true", help=argparse.SUPPRESS)
 
     usr = sub.add_parser("user", help="Manage user profile", parents=[persona_parent])
     usr_sub = usr.add_subparsers(dest="subcommand")
@@ -2650,12 +2678,12 @@ def main():
             ):
                 raise ConfigError("persona: expected a name inside the local persona store")
             config = backend_config()
-            if fn in (cmd_ui, cmd_curator_run, cmd_memory_compose, cmd_topics_scan):
+            if fn in (cmd_ui, cmd_curator_run, cmd_topics_scan):
                 require_local_backend(config, "memory")
             remote_memory = uses_memory and config.memory.backend == "litellm"
             if uses_skills:
                 require_local_backend(config, "skills")
-        if not remote_memory:
+        if not remote_memory and not (fn is cmd_memory_compose and args.backend_only):
             ensure_dirs()
         fn(args)
     except ConfigError as exc:
