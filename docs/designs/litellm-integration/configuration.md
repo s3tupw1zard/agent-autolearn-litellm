@@ -1,10 +1,9 @@
 # Autolearn configuration (A02)
 
-The shared Python model is `skills/autolearn/scripts/config.py`. Autolearn still
-uses local storage by default. Selecting `litellm` records intent for that
-backend family; it cannot start a client, use the network, or fall back to local
-storage. Retry, offline, cache, identity and budget settings describe future
-behavior; A02 does not change recall, scheduling or learning policy.
+The shared Python model is `skills/autolearn/scripts/config.py`. Autolearn uses
+local storage by default. Selecting `litellm` for memory enables the
+[A04 memory backend](memory.md) on supported commands. LiteLLM skills storage
+is reserved for A08. A selected remote backend does not fall back to local storage.
 
 ## Sources and precedence
 
@@ -42,7 +41,7 @@ the consumers of the flat file.
 | --- | --- | --- |
 | `memory.backend`, `skills.backend` | `local` (each) | `local`, `litellm`; independent choices |
 | `memory.scope` | `user` | `user`, `team`; actual authorization remains server-side |
-| `memory.conflict_strategy` | `immutable_events` | The declared strategy for remote memory is immutable learning events plus deterministic consolidation. A04 implements it; A02 has no event writes or consolidation. |
+| `memory.conflict_strategy` | `immutable_events` | Immutable learning events plus deterministic consolidation; see [A04 conflict behavior](memory.md#conflict-and-failure-behavior). |
 | `litellm.base_url` | unset | Proxy origin: HTTPS or loopback HTTP; no userinfo, API path, query or fragment |
 | `litellm.storage_key_ref`, `litellm.model_key_ref` | unset (each) | Separate role-specific `env:` references; see below |
 | `litellm.connect_timeout_seconds` | `5` | Number, `0.1`–`60` |
@@ -99,13 +98,13 @@ existing record format and lazy legacy read. The skill adapter covers
 `SKILL.md`, archive moves and `.usage.json`. CLI commands still own Markdown
 templates and patching, discovery links, wiki/provenance and usage counters.
 
-- `autolearn memory`, `user`, `retention` and `topics scan` require the
-  selected Memory backend; `autolearn skill` requires the selected Skills
-  backend, as does `curator status`. The CLI Inspector and `curator run`
-  require both to be local.
-  These checks happen before store initialization. A selected `litellm`
-  backend without a usable storage key reports “not configured”; with a key
-  and URL it reports “not available yet”. The model key is never a substitute.
+- `autolearn memory` (except `compose`), `user` and `retention` use the selected
+  Memory backend. `memory compose` and `topics scan` require local memory.
+  `autolearn skill` and `curator status` require the selected Skills backend;
+  the CLI Inspector and `curator run` require both to be local. These checks
+  happen before store initialization. A selected `litellm` backend without a
+  usable storage key or proxy URL reports “not configured”. The model key is
+  never a substitute.
 - The standalone composer, retention, topic scanner and Inspector still
   open local files directly. Inspector actions and usage reads also use
   direct paths internally. Context Markdown, topic candidate files and
