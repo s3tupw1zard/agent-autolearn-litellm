@@ -7,6 +7,7 @@ This is a source inventory at Autolearn `0b32181`, not a design for changing the
 See [A02 configuration and storage interfaces](configuration.md) for the implemented settings, local adapters and remaining direct paths.
 See [A03 HTTP transport](transport.md) for the shared client contract for A04 and A08.
 See [A04 memory backend](memory.md) for restricted-key setup, scoped CRUD, and event consolidation.
+See [A05 recall and context composition](recall.md) for bounded session recall and the OpenCode V2 hook.
 
 ## Persistence inventory
 

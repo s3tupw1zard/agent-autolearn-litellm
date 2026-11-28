@@ -102,10 +102,10 @@ a row can still read it directly, regardless of the prefix.
   failures remain distinguishable; upstream details, keys and payloads are
   omitted from error messages and logs. Item 404 maps to absence for lookups;
   authentication or authorization errors are not treated as empty memory.
-  No local or cached fallback applies.
+  CRUD has no local or cached fallback.
 
-**A05:** use scoped records from the backend for local recall ranking and
-budgeting; define project-safe rendering without the shared context path.
+**A05:** see [scoped recall and context composition](recall.md) for ranking,
+budgeting, snapshots and project-safe rendering.
 **A06:** define import, conflict reconciliation, queue/cache, legacy sync
 cutover, and recovery. Establish the scope and coordinate writers before
 enabling a deployment. Tests for A04 exercise a loopback HTTP proxy only.
