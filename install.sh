@@ -62,6 +62,16 @@ rm -rf "$SKILLS_DIR/autolearn-reviewer" "$SKILLS_DIR/autolearn-curator" "$SKILLS
 rm -rf "$SKILLS_DIR/autolearn"
 cp -r "$REPO_DIR/skills/autolearn" "$SKILLS_DIR/"
 
+CLI="$SKILLS_DIR/autolearn/scripts/autolearn.py"
+MEMORY_BACKEND=local
+if [[ ${AUTOLEARN_MEMORY_BACKEND+x} || -f "${AUTOLEARN_HOME:-$HOME/.autolearn}/litellm.yaml" ]]; then
+    if ! command -v uv &>/dev/null; then
+        echo "  Error: uv is required to determine the configured memory backend."
+        exit 1
+    fi
+    MEMORY_BACKEND="$(uv run "$CLI" memory compose --backend-only)"
+fi
+
 # 3. Patch opencode.json
 echo "[3/5] Configuring opencode.json..."
 mkdir -p "$(dirname "$OPENCODE_JSON")"
@@ -109,6 +119,7 @@ if 'instructions' not in data:
     data['instructions'] = []
 instructions = data['instructions'] if isinstance(data['instructions'], list) else [data['instructions']]
 ctx_entry = os.path.expanduser('~/.autolearn/personas/default/memory.context.md')
+local_memory = '$MEMORY_BACKEND' == 'local'
 # Strip superseded memory.md paths (persona + flat layout), matching both
 # expanded absolute paths and literal-tilde forms.
 superseded = {
@@ -117,11 +128,18 @@ superseded = {
     '~/.autolearn/personas/default/memory.md',
     '~/.autolearn/memory.md',
 }
+if not local_memory:
+    memory_root = os.environ.get('AUTOLEARN_HOME', os.path.expanduser('~/.autolearn'))
+    for entry in (ctx_entry, os.path.join(memory_root, 'memory.md'),
+                  os.path.join(memory_root, 'personas/default/memory.md'),
+                  os.path.join(memory_root, 'personas/default/memory.context.md')):
+        superseded.add(entry)
+        superseded.add(entry.replace(os.path.expanduser('~'), '~', 1))
 if any(i in superseded for i in instructions):
     instructions = [i for i in instructions if i not in superseded]
     data['instructions'] = instructions
     changed = True
-if ctx_entry not in instructions:
+if local_memory and ctx_entry not in instructions:
     instructions.append(ctx_entry)
     data['instructions'] = instructions
     changed = True
@@ -171,11 +189,9 @@ else:
 
 # 4. Initialize + bootstrap the registry (migrates legacy memory.md if present)
 echo "[4/5] Initializing autolearn store..."
-CLI="$SKILLS_DIR/autolearn/scripts/autolearn.py"
-if [[ ! -f "$CLI" ]]; then
-  CLI="$SKILLS_DIR/autolearn-reviewer/scripts/autolearn.py"
-fi
-if command -v uv &>/dev/null; then
+if [[ "$MEMORY_BACKEND" != local ]]; then
+    echo "  LiteLLM memory selected; skipping local registry bootstrap."
+elif command -v uv &>/dev/null; then
     uv run "$CLI" init
     uv run "$CLI" retention score   # migrates legacy store -> registry, scores tiers
     uv run "$CLI" memory compose    # generate memory.context.md from the registry
@@ -194,8 +210,10 @@ OK=true
 [[ -f "$SKILLS_DIR/autolearn/SKILL.md" ]] || { echo "  MISSING: skills/autolearn"; OK=false; }
 [[ -f "$SKILLS_DIR/autolearn/scripts/autolearn.py" ]] || { echo "  MISSING: skills/autolearn/scripts/autolearn.py"; OK=false; }
 [[ -f "$SKILLS_DIR/autolearn/scripts/improve.py" ]] || { echo "  MISSING: skills/autolearn/scripts/improve.py"; OK=false; }
-[[ -f "$HOME/.autolearn/personas/default/memory.context.md" ]] || { echo "  MISSING: ~/.autolearn/personas/default/memory.context.md"; OK=false; }
-[[ -f "$HOME/.autolearn/personas/default/memories.jsonl" ]] || { echo "  MISSING: ~/.autolearn/personas/default/memories.jsonl"; OK=false; }
+if [[ "$MEMORY_BACKEND" == local ]]; then
+    [[ -f "$HOME/.autolearn/personas/default/memory.context.md" ]] || { echo "  MISSING: ~/.autolearn/personas/default/memory.context.md"; OK=false; }
+    [[ -f "$HOME/.autolearn/personas/default/memories.jsonl" ]] || { echo "  MISSING: ~/.autolearn/personas/default/memories.jsonl"; OK=false; }
+fi
 
 echo ""
 if $OK; then

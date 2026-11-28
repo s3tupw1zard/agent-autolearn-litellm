@@ -26,7 +26,8 @@ export const AutolearnPlugin = async (ctx) => {
   }
 
   const { client, directory, worktree } = ctx
-  core.ensureStore()
+  const localMemory = await core.memoryBackend() === "local"
+  core.ensureStore({ localMemory })
 
   // @spec CM-GUARD-002
   // Keyed by directory: opencode loads the plugin once per directory in a
@@ -59,8 +60,9 @@ export const AutolearnPlugin = async (ctx) => {
   const projectName = () => (directory || worktree || process.cwd()).split("/").pop() || "unknown"
   const reviewCwd = () => directory || worktree || process.cwd()
 
-  core.injectInstructions()
-  core.composeContext()
+  core.injectInstructions({ localMemory })
+  if (localMemory) core.composeContext()
+  else console.warn("[autolearn] LiteLLM recall requires the OpenCode v2 plugin.")
 
   // `config` must be mutable — re-read at every trigger point so live edits
   // to config.yaml take effect without a plugin reload.

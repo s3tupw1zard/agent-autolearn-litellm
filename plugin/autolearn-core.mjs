@@ -34,9 +34,10 @@ import {
   unlinkSync,
   writeFileSync,
 } from "fs"
-import { spawn as nodeSpawn } from "child_process"
+import { execFile, spawn as nodeSpawn } from "child_process"
+import { createHash } from "node:crypto"
 import { homedir } from "os"
-import { join } from "path"
+import { dirname, join } from "path"
 
 export const AL_HOME = process.env.AUTOLEARN_HOME || join(homedir(), ".autolearn")
 export const PERSONAS_DIR = join(AL_HOME, "personas")
@@ -97,17 +98,17 @@ export function redact(str) {
 }
 
 // @spec KS-MEM-001 (ensures directory tree exists before any operation)
-export function ensureStore() {
-  migrateToPersonas()
+export function ensureStore({ localMemory = true } = {}) {
+  if (localMemory) migrateToPersonas()
   mkdirSync(DEFAULT_PERSONA_DIR, { recursive: true })
   mkdirSync(BIN_DIR, { recursive: true })
   mkdirSync(SKILLS_DIR, { recursive: true })
   mkdirSync(ARCHIVE_DIR, { recursive: true })
   mkdirSync(REVIEWS_DIR, { recursive: true })
-  if (!existsSync(MEMORY_FILE)) {
+  if (localMemory && !existsSync(MEMORY_FILE)) {
     writeFileSync(MEMORY_FILE, "# Autolearn Memory\n\n<!-- Managed by autolearn. -->\n\n")
   }
-  if (!existsSync(USER_FILE)) {
+  if (localMemory && !existsSync(USER_FILE)) {
     writeFileSync(USER_FILE, "# User Profile\n\n<!-- Managed by autolearn. -->\n\n")
   }
   if (!existsSync(CONFIG_FILE)) {
@@ -425,10 +426,123 @@ export function truncate(text, maxLen) {
   return text.slice(0, maxLen - 3) + "..."
 }
 
+function composeSubprocess(args, { project, text } = {}) {
+  return new Promise(resolve => {
+    const child = execFile("uv", ["run", "--no-project", AUTOLEARN_CLI, "memory", "compose", ...args], {
+      cwd: dirname(AUTOLEARN_CLI),
+      env: project ? { ...process.env, AGENT_PROJECT_NAME: project } : process.env,
+      timeout: 8000,
+      maxBuffer: 96 * 1024,
+    }, (error, stdout, stderr) => resolve({ ok: !error, stdout, stderr }))
+    child.stdin?.on("error", () => {})
+    child.stdin?.end(text)
+  })
+}
+
+export function memoryBackend() {
+  if (process.env.AUTOLEARN_MEMORY_BACKEND === undefined && !existsSync(join(AL_HOME, "litellm.yaml"))) return "local"
+  return composeSubprocess(["--backend-only"]).then(({ ok, stdout }) => {
+    const backend = stdout.trim()
+    return ok && (backend === "local" || backend === "litellm") ? backend : "unknown"
+  })
+}
+
+export async function recallContext({ project, session, text }) {
+  const { ok, stdout, stderr } = await composeSubprocess(
+    ["--session", session, "--context-stdin"], { project, text: text.slice(0, 8192) },
+  )
+  return {
+    ok,
+    text: ok ? stdout : "",
+    stale: ok && stderr.includes("LiteLLM recall offline: using explicitly enabled stale cache."),
+  }
+}
+
+export function recallProject(directory, configured) {
+  if (configured !== undefined) {
+    return typeof configured === "string" && /^[a-z0-9][a-z0-9_.-]{0,127}$/i.test(configured)
+      && configured !== "global" ? configured : undefined
+  }
+  if (typeof directory === "string" && directory) {
+    const digest = createHash("sha256").update(directory).digest("hex")
+    return `location-${digest}`
+  }
+}
+
+const managedInstructions = new Set(
+  [MEMORY_FILE, LEGACY_MEMORY_FILE, join(AL_HOME, "memory.md"),
+    join(homedir(), ".autolearn", "personas", "default", "memory.context.md"),
+    join(homedir(), ".autolearn", "personas", "default", "memory.md"),
+    join(homedir(), ".autolearn", "memory.md")]
+    .flatMap(path => [path, path.replace(homedir(), "~")]),
+)
+
+// The host may already have loaded its config when setup removes the entry.
+export function suppressLocalMemory(system) {
+  for (const part of system) {
+    if (typeof part.text !== "string") continue
+    const sources = part.metadata?.experimental?.instructions ?? []
+    for (const { key, text } of sources) {
+      const path = key?.replace(/^file:(?:\/\/)?/, "")
+      if (typeof text === "string" && text &&
+          (managedInstructions.has(path) || text.trimStart().startsWith("# Autolearn Memory\n\n<!-- Managed by autolearn."))) {
+        part.text = part.text.split(text).join("")
+      }
+    }
+  }
+}
+
+export function createRecallHook({ backend, project, fetchContext = recallContext }) {
+  const sections = new Map()
+  const unavailable = "Autolearn: LiteLLM memory recall unavailable for this context section."
+  function remember(session, state) {
+    sections.delete(session)
+    sections.set(session, state)
+    if (sections.size > 1024) sections.delete(sections.keys().next().value)
+  }
+  return {
+    endSection(sessionID, sequence) {
+      const previous = sections.get(sessionID)
+      if (typeof sequence === "number" && previous?.sequence >= sequence) return
+      remember(sessionID, { sequence, started: false })
+    },
+    forgetSession(sessionID) { sections.delete(sessionID) },
+    async context(event) {
+      suppressLocalMemory(event.system)
+      const session = event.sessionID
+      if (!session || event.agent === "autolearn-reviewer") return
+      const section = sections.get(session) ?? {}
+      remember(session, section)
+      if (section.started) return
+      section.started = true
+
+      let result
+      if (backend === "litellm" && project && project !== "global") {
+        const user = event.messages.findLast(message => message.role === "user")
+        const content = typeof user?.content === "string" ? user.content :
+          (Array.isArray(user?.content) ? user.content.find(part => part.type === "text")?.text : "")
+        try {
+          result = await fetchContext({ project, session, text: content || "" })
+        } catch {}
+      }
+      if (sections.get(session) !== section) return
+      if (!result?.ok) {
+        console.warn(`[autolearn] ${unavailable}`)
+        event.system.push({ type: "text", text: unavailable })
+      } else if (result.text) {
+        event.system.push({ type: "text", text: result.text })
+      } else if (result.stale) {
+        event.system.push({ type: "text", text: "Autolearn: explicitly enabled STALE CACHE contains no usable context." })
+      }
+    },
+  }
+}
+
 // @spec MI-CMP-009, MI-CMP-010
-export function injectInstructions() {
+export function injectInstructions({ localMemory = true } = {}) {
   try {
-    const configPath = join(homedir(), ".config", "opencode", "opencode.json")
+    const configRoot = !localMemory && process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
+    const configPath = join(configRoot, "opencode", "opencode.json")
     if (!existsSync(configPath)) return
     const raw = readFileSync(configPath, "utf-8")
     const data = JSON.parse(raw)
@@ -443,13 +557,14 @@ export function injectInstructions() {
       legacyForms.add(join(homedir(), ".autolearn", "memory.md").replace(homedir(), "~"))
       legacyForms.add(LEGACY_MEMORY_FILE.replace(homedir(), "~"))
     } catch {}
-    const hadSuperseded = data.instructions.some(p => legacyForms.has(p))
+    const obsolete = localMemory ? legacyForms : managedInstructions
+    const hadSuperseded = data.instructions.some(p => obsolete.has(p))
     let changed = hadSuperseded
     if (hadSuperseded) {
-      data.instructions = data.instructions.filter(p => !legacyForms.has(p))
+      data.instructions = data.instructions.filter(p => !obsolete.has(p))
     }
 
-    if (!data.instructions.includes(MEMORY_FILE)) {
+    if (localMemory && !data.instructions.includes(MEMORY_FILE)) {
       data.instructions.push(MEMORY_FILE)
       changed = true
     }
