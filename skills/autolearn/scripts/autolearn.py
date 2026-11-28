@@ -2,7 +2,7 @@
 
 Commands:
   memory add/remove/list/strengths   Manage persistent memory
-  memory status                     Inspect the authoritative memory backend
+  memory import/export/status        Migrate or inspect the memory backend
   queue flush/status                 Replay or inspect pending LiteLLM writes
   user add/remove/list               Manage user profile
   skill create/patch/archive/list    Manage agent-created skills
@@ -72,9 +72,11 @@ import inspector_server
 from config import AutolearnConfig, ConfigError, load_config as load_backend_config
 from litellm_memory import RecordError
 from litellm_transport import LiteLLMError
+from memory_migration import export_registry, import_registry
 from memory_queue import MemoryQueue
 from recall import STALE_NOTICE, compose_remote
 from recall_cache import RecallCache
+from registry import REGISTRY_FILE as MEMORY_REGISTRY_FILE
 from storage import (
     LocalSkillsBackend,
     MemoryBackend,
@@ -817,6 +819,41 @@ def cmd_memory_status(args):
         "legacy_sync_blocked": config.memory.backend == "litellm",
         "queue": MemoryQueue(DATA_HOME, ACTIVE_PERSONA).status(),
     }))
+
+
+def cmd_memory_import(args):
+    config = backend_config()
+    require_no_legacy_sync()
+    if not args.dry_run and config.memory.backend != "litellm":
+        raise ConfigError("memory import requires memory.backend=litellm; use --dry-run to preview")
+    source = ACTIVE_PERSONA_DIR / MEMORY_REGISTRY_FILE
+    if ACTIVE_PERSONA == "default" and not PERSONAS_DIR.exists():
+        source = DATA_HOME / MEMORY_REGISTRY_FILE
+    report = import_registry(
+        source, persona=ACTIVE_PERSONA, mapped_persona=config.identity.personas.get(ACTIVE_PERSONA, ACTIVE_PERSONA),
+        project=memory_project(), dry_run=args.dry_run,
+        open_lane=lambda lane: open_remote_memory(
+            config, ACTIVE_PERSONA_DIR, project=lane,
+            on_write=None if args.dry_run else RecallCache(DATA_HOME).invalidate,
+            queue=None if args.dry_run else MemoryQueue(DATA_HOME, ACTIVE_PERSONA),
+        ),
+    )
+    print(json.dumps(report))
+    if report["counts"]["error"] or report["counts"]["conflict"]:
+        sys.exit(1)
+
+
+def cmd_memory_export(args):
+    config = backend_config()
+    require_no_legacy_sync()
+    if config.memory.backend != "litellm":
+        raise ConfigError("memory export requires memory.backend=litellm")
+    backend = open_remote_memory(config, ACTIVE_PERSONA_DIR, project=memory_project())
+    try:
+        count = export_registry(backend, args.output)
+    finally:
+        backend.close()
+    print(json.dumps({"exported": count, "project": memory_project()}))
 
 
 def cmd_queue_status(args):
@@ -2452,6 +2489,10 @@ def main():
     mem_rm = mem_sub.add_parser("remove", help="Remove entries matching keyword")
     mem_rm.add_argument("keyword", help="Keyword to match")
     mem_sub.add_parser("list", help="List all memory entries")
+    mem_import = mem_sub.add_parser("import", help="Import the local registry into LiteLLM")
+    mem_import.add_argument("--dry-run", action="store_true", help="Compare records without writing")
+    mem_export = mem_sub.add_parser("export", help="Export the selected LiteLLM lane to JSONL")
+    mem_export.add_argument("--output", required=True, type=Path, help="New local file (never overwritten)")
     mem_sub.add_parser("status", help="Show authoritative backend and legacy-sync status")
     mem_sub.add_parser("strengths", help="Show reinforcement statistics")
     mem_strength = mem_sub.add_parser("strengthen", help="Reinforce an existing memory (agent semantic dedup)")
@@ -2636,6 +2677,8 @@ def main():
             "add": cmd_memory_add,
             "remove": cmd_memory_remove,
             "list": cmd_memory_list,
+            "import": cmd_memory_import,
+            "export": cmd_memory_export,
             "status": cmd_memory_status,
             "strengths": cmd_memory_strengths,
             "strengthen": cmd_memory_strengthen,
@@ -2773,7 +2816,7 @@ def main():
             if uses_skills:
                 require_local_backend(config, "skills")
         owns_initialization = fn in (
-            cmd_memory_status, cmd_sync_push, cmd_sync_pull,
+            cmd_memory_import, cmd_memory_export, cmd_memory_status, cmd_sync_push, cmd_sync_pull,
             cmd_queue_status, cmd_queue_flush,
         ) or (fn is cmd_memory_compose and args.backend_only)
         if not remote_memory and not owns_initialization:
