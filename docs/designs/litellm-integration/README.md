@@ -12,6 +12,7 @@ See [A06 migration and offline operations](migration.md) for cutover, export and
 See [A07 knowledge scope](knowledge-scope.md) for the per-category centralization matrix, local-by-default decisions and Skills Hub preparation.
 See [A08 Skills Hub](skills-hub.md) for the native `/skill-hub/*` adapter, SKILL.md/ZIP contract, conflict handling and A09/A10 handoffs.
 See [A09 approval service](approver.md) for the isolated administrator service, allowlist, review catalog, revision binding and failure behavior.
+See [A10 automatic skill sync](skill-sync.md) for authorized catalog/detail/archive synchronization, managed-vs-manual protection, atomic swap, last-good recovery, CLI/exit codes and the OpenCode V2 reload finding.
 
 ## Persistence inventory
 
