@@ -253,6 +253,29 @@ def _identity_map(value, field_name: str) -> Mapping[str, str]:
     return MappingProxyType(dict(value))
 
 
+def _budgets(raw: dict, legacy: dict, env: Mapping[str, str]) -> BudgetConfig:
+    bounds = {
+        "context_budget_chars": (1, 100_000),
+        "review_threshold": (0, 10_000),
+        "max_conversation_buffer": (0, 10_000),
+        "min_interval_ms": (0, 86_400_000),
+        "max_reviews_per_day": (0, 10_000),
+        "max_skill_changes_per_review": (0, 1),
+    }
+    # Inherit compatible values without interpreting or rejecting a legacy
+    # runtime setting that an existing consumer handles differently.
+    inherited = {}
+    for name, (lower, upper) in bounds.items():
+        value = legacy.get(name)
+        if type(value) is int and lower <= value <= upper:
+            inherited[name] = value
+    values = _section(raw, "budgets", BudgetConfig(), env, legacy=inherited)
+    return BudgetConfig(**{
+        name: _number(values[name], f"budgets.{name}", lower, upper)
+        for name, (lower, upper) in bounds.items()
+    })
+
+
 def load_config(
     home: Path | None = None,
     *,
@@ -274,7 +297,6 @@ def load_config(
         raise ConfigError("identity: expected a mapping")
     _check_keys(identity, ("personas", "projects"), "identity")
     legacy = _read_yaml(legacy_config, legacy=True) if legacy_config is not None else {}
-    budgets = _section(raw, "budgets", BudgetConfig(), env, legacy=legacy)
 
     initial = _number(proxy["backoff_initial_seconds"], "litellm.backoff_initial_seconds", 0, 60, kind=float)
     maximum = _number(proxy["backoff_max_seconds"], "litellm.backoff_max_seconds", initial, 60, kind=float)
@@ -309,16 +331,5 @@ def load_config(
             personas=_identity_map(identity.get("personas", {}), "identity.personas"),
             projects=_identity_map(identity.get("projects", {}), "identity.projects"),
         ),
-        budgets=BudgetConfig(
-            context_budget_chars=_number(budgets["context_budget_chars"], "budgets.context_budget_chars", 1, 100_000),
-            review_threshold=_number(budgets["review_threshold"], "budgets.review_threshold", 0, 10_000),
-            max_conversation_buffer=_number(
-                budgets["max_conversation_buffer"], "budgets.max_conversation_buffer", 0, 10_000,
-            ),
-            min_interval_ms=_number(budgets["min_interval_ms"], "budgets.min_interval_ms", 0, 86_400_000),
-            max_reviews_per_day=_number(budgets["max_reviews_per_day"], "budgets.max_reviews_per_day", 0, 10_000),
-            max_skill_changes_per_review=_number(
-                budgets["max_skill_changes_per_review"], "budgets.max_skill_changes_per_review", 0, 1,
-            ),
-        ),
+        budgets=_budgets(raw, legacy, env),
     )

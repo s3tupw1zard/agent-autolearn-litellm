@@ -69,6 +69,15 @@ identity:
     assert "stale_after_days: 0" in legacy.read_text(encoding="utf-8")
 
 
+def test_legacy_values_outside_the_typed_schema_do_not_block_local_calls(tmp_path):
+    legacy = tmp_path / "config.yaml"
+    legacy.write_text("min_interval_ms: -1\ncontext_budget_chars: 2200\n", encoding="utf-8")
+    config = load_config(tmp_path, legacy_config=legacy, environ={})
+    assert config.budgets.min_interval_ms == 180_000
+    assert config.budgets.context_budget_chars == 2200
+    assert legacy.read_text(encoding="utf-8").startswith("min_interval_ms: -1\n")
+
+
 @pytest.mark.parametrize(("text", "field"), [
     ("memory: {backend: unknown}", "memory.backend"),
     ("memory: {scope: public}", "memory.scope"),

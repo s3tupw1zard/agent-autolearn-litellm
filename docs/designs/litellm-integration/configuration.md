@@ -32,7 +32,9 @@ expected format; they do not echo supplied YAML, environment values, paths,
 unknown keys, or credential references. Unrelated environment variables and
 legacy flat keys outside the budget view are ignored by this loader and still
 available to their existing consumers. Missing, unreadable, or malformed
-legacy files contribute no budget values to this view.
+legacy files contribute no budget values to this view. Legacy values outside
+the typed schema do not override the typed defaults and remain untouched for
+the consumers of the flat file.
 
 ## Fields and defaults
 
