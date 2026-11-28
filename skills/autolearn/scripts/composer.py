@@ -14,6 +14,7 @@ from pathlib import Path
 
 import registry
 from registry import MemoryRegistry
+from storage import MemoryBackend
 
 DEFAULT_CONFIG = {"context_budget_chars": 3000}
 
@@ -46,7 +47,7 @@ def retention(record: dict) -> float:
 
 
 # @spec MI-CMP-001, MI-CMP-002, MI-CMP-003, MI-CMP-004, MI-CMP-005, MI-CMP-007, MI-CMP-008
-def compose(registry_obj: MemoryRegistry, ctx_tokens: set[str],
+def compose(registry_obj: MemoryBackend, ctx_tokens: set[str],
             config: dict = DEFAULT_CONFIG) -> str:
     records = registry_obj.load_active()
     if not records:

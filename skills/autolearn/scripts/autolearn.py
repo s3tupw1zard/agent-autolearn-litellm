@@ -63,11 +63,19 @@ import stdio_guard
 # Memory Insight subsystem (registry + retention + composer + shift + ui).
 # These are siblings in the same scripts dir; imported here so the CLI can
 # dispatch to them. See docs/designs/memory-insight/LLD.md.
-import registry
 import retention
 import composer
 import shift
 import inspector_server
+from config import AutolearnConfig, ConfigError, load_config as load_backend_config
+from storage import (
+    LocalSkillsBackend,
+    MemoryBackend,
+    SkillsBackend,
+    open_memory_backend,
+    open_skills_backend,
+    require_local_backend,
+)
 
 # Certified Procedures subsystem (outcome index + falsify + shortcuts).
 # See docs/designs/certified-procedures/LLD.md.
@@ -258,18 +266,17 @@ def write_md(path: Path, content: str):
     path.write_text(content)
 
 
+def local_skills() -> LocalSkillsBackend:
+    return LocalSkillsBackend(SKILLS_DIR, ARCHIVE_DIR, USAGE_FILE)
+
+
 def load_usage() -> dict:
-    if USAGE_FILE.exists():
-        try:
-            return json.loads(USAGE_FILE.read_text())
-        except (json.JSONDecodeError, OSError):
-            pass
-    return {}
+    return local_skills().load_usage()
 
 
 def save_usage(data: dict):
     ensure_dirs()
-    USAGE_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    local_skills().save_usage(data)
 
 
 # @spec CP-OUT-005, CP-INT-001, SM-LC-013, SM-LC-014, SM-LC-015, SM-LC-016
@@ -703,9 +710,16 @@ def cmd_init(args):
 # thin wrappers over registry.py so the reviewer agent's existing CLI surface is
 # preserved. See docs/designs/memory-insight/ (MI-REG-015/016).
 
-def memory_registry():
-    """MemoryRegistry for the active persona dir (set by set_persona)."""
-    return registry.MemoryRegistry(ACTIVE_PERSONA_DIR)
+def backend_config() -> AutolearnConfig:
+    return load_backend_config(DATA_HOME, legacy_config=CONFIG_FILE)
+
+
+def memory_registry() -> MemoryBackend:
+    return open_memory_backend(backend_config(), ACTIVE_PERSONA_DIR)
+
+
+def skills_backend() -> SkillsBackend:
+    return open_skills_backend(backend_config(), SKILLS_DIR, ARCHIVE_DIR, USAGE_FILE)
 
 
 def refresh_context():
@@ -907,17 +921,11 @@ def cmd_user_list(args):
 
 # @spec SM-SC-001, SM-SC-002, SM-SC-003, SM-SC-004, SM-SC-005
 def cmd_skill_create(args):
+    backend = skills_backend()
     ensure_dirs()
     name = slugify(args.name)
     desc = args.description
     skill_dir = SKILLS_DIR / name
-    skill_file = skill_dir / "SKILL.md"
-
-    if skill_file.exists():
-        print(f"Skill already exists: {name}")
-        sys.exit(1)
-
-    skill_dir.mkdir(parents=True, exist_ok=True)
 
     content = f"""---
 name: {name}
@@ -935,9 +943,13 @@ created_at: "{date.today().isoformat()}"
 
 TODO: Add specific instructions based on observed patterns.
 """
-    skill_file.write_text(content)
+    try:
+        backend.create(name, content)
+    except FileExistsError:
+        print(f"Skill already exists: {name}")
+        sys.exit(1)
 
-    usage = load_usage()
+    usage = backend.load_usage()
     usage[name] = {
         "created_by": "autolearn",
         "created_at": date.today().isoformat(),
@@ -946,7 +958,8 @@ TODO: Add specific instructions based on observed patterns.
         "last_activity_at": date.today().isoformat(),
         "state": "active",
     }
-    save_usage(usage)
+    ensure_dirs()
+    backend.save_usage(usage)
 
     # @spec WIKI-IMP-001, WIKI-SKL-001 — harness-written ledger + provenance
     if wiki_layer.enabled(ACTIVE_PERSONA_DIR):
@@ -973,16 +986,15 @@ TODO: Add specific instructions based on observed patterns.
 
 # @spec SM-SP-001, SM-SP-002, SM-SP-003, SM-SP-004, SM-SP-005
 def cmd_skill_patch(args):
+    backend = skills_backend()
     name = slugify(args.name)
     section = args.section
     content = args.content
-    skill_file = SKILLS_DIR / name / "SKILL.md"
-
-    if not skill_file.exists():
+    try:
+        existing = backend.read(name)
+    except FileNotFoundError:
         print(f"Skill not found: {name}")
         sys.exit(1)
-
-    existing = skill_file.read_text()
 
     section_header = f"## {section}"
     if section_header in existing:
@@ -1012,13 +1024,14 @@ def cmd_skill_patch(args):
     else:
         existing = existing.rstrip() + f"\n\n{section_header}\n\n- {content}\n"
 
-    skill_file.write_text(existing)
+    backend.replace(name, existing)
 
-    usage = load_usage()
+    usage = backend.load_usage()
     if name in usage:
         usage[name]["patch_count"] = usage[name].get("patch_count", 0) + 1
         usage[name]["last_activity_at"] = date.today().isoformat()
-    save_usage(usage)
+    ensure_dirs()
+    backend.save_usage(usage)
 
     # @spec WIKI-IMP-001, WIKI-SKL-002 — harness-written ledger + provenance append
     if wiki_layer.enabled(ACTIVE_PERSONA_DIR):
@@ -1038,29 +1051,27 @@ def cmd_skill_patch(args):
 
 # @spec SM-SA-001, SM-SA-002, SM-SA-003, SM-SA-004, SM-SA-005
 def cmd_skill_archive(args):
+    backend = skills_backend()
     name = slugify(args.name)
-    skill_dir = SKILLS_DIR / name
-
-    if not skill_dir.exists():
+    try:
+        backend.archive(name)
+    except FileNotFoundError:
         print(f"Skill not found: {name}")
         sys.exit(1)
-
-    dest = ARCHIVE_DIR / name
-    if dest.exists():
+    except FileExistsError:
         print(f"Skill already archived: {name}")
         sys.exit(1)
-
-    skill_dir.rename(dest)
 
     link_path = AGENTS_SKILLS_DIR / name
     if link_path.is_symlink():
         link_path.unlink()
 
-    usage = load_usage()
+    usage = backend.load_usage()
     if name in usage:
         usage[name]["state"] = "archived"
         usage[name]["archived_at"] = date.today().isoformat()
-    save_usage(usage)
+    ensure_dirs()
+    backend.save_usage(usage)
 
     # @spec WIKI-IMP-001 — harness-written ledger
     if wiki_layer.enabled(ACTIVE_PERSONA_DIR):
@@ -1076,7 +1087,7 @@ def cmd_skill_archive(args):
 
 # @spec SM-SL-001, SM-SL-002
 def cmd_skill_list(args):
-    usage = load_usage()
+    usage = skills_backend().load_usage()
     if not usage:
         print("No skills created yet.")
         return
@@ -1091,7 +1102,7 @@ def cmd_skill_list(args):
 
 # @spec SM-SU-001, SM-SU-002
 def cmd_skill_usage(args):
-    usage = load_usage()
+    usage = skills_backend().load_usage()
     if not usage:
         print("No usage data.")
         return
@@ -2605,17 +2616,38 @@ def main():
             print(f"Usage: autolearn {args.command} <subcommand>")
             sys.exit(1)
         fn = cmd_map.get(subcmd)
-        if fn:
-            ensure_dirs()
-            fn(args)
-        else:
+        if fn is None:
             print(f"Unknown subcommand: {args.command} {subcmd}")
             sys.exit(1)
     elif callable(cmd_map):
-        ensure_dirs()
-        cmd_map(args)
+        fn = cmd_map
     else:
         parser.print_help()
+        return
+
+    # Fail closed before ensure_dirs can initialise or migrate the local store.
+    # The Inspector and curator still have direct filesystem callers internally.
+    uses_memory = args.command in ("memory", "user", "retention", "ui") or fn in (
+        cmd_topics_scan, cmd_curator_run,
+    )
+    uses_skills = args.command in ("skill", "curator", "ui")
+    try:
+        if uses_memory or uses_skills:
+            if (
+                persona_name in (".", "..") or any(char in persona_name for char in "/\\:\0")
+                or not ACTIVE_PERSONA_DIR.resolve().is_relative_to(PERSONAS_DIR.resolve())
+            ):
+                raise ConfigError("persona: expected a name inside the local persona store")
+            config = backend_config()
+            if uses_memory:
+                require_local_backend(config, "memory")
+            if uses_skills:
+                require_local_backend(config, "skills")
+        ensure_dirs()
+        fn(args)
+    except ConfigError as exc:
+        print(f"Autolearn configuration error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
