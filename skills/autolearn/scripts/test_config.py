@@ -26,6 +26,16 @@ def test_local_defaults_do_not_create_files(tmp_path):
     assert config.budgets.context_budget_chars == 3000
     assert config.budgets.max_reviews_per_day == 60
     assert config.budgets.max_skill_changes_per_review == 1
+    assert config.decisions.enabled is False
+    assert config.decisions.model is None
+    assert config.decisions.base_url is None
+    assert config.decisions.key_ref is None
+    assert config.decisions.timeout_seconds == 10
+    assert config.decisions.max_questions == 4
+    assert config.decisions.context_budget_tokens == 4000
+    assert config.decisions.question_budget_tokens == 1000
+    assert config.decisions.max_calls_per_run == 1
+    assert config.decisions.max_calls_per_day == 20
     assert not home.exists()
 
 
@@ -100,6 +110,24 @@ def test_legacy_values_outside_the_typed_schema_do_not_block_local_calls(tmp_pat
     ("litellm: {base_url: 'https://example.com?'}", "litellm.base_url"),
     ("litellm: {base_url: 'https://example..com'}", "litellm.base_url"),
     ("litellm: {base_url: 'https://[::1]text'}", "litellm.base_url"),
+    ("decisions: {enabled: 'true'}", "decisions.enabled"),
+    ("decisions: {enabled: 1}", "decisions.enabled"),
+    ("decisions: {model: ''}", "decisions.model"),
+    ("decisions: {model: 7}", "decisions.model"),
+    ("decisions: {base_url: 'http://example.com'}", "decisions.base_url"),
+    ("decisions: {base_url: 'https://example.com/v1'}", "decisions.base_url"),
+    ("decisions: {key_ref: 'env:AUTOLEARN_LITELLM_STORAGE_KEY'}", "decisions.key_ref"),
+    ("decisions: {key_ref: 'raw-secret'}", "decisions.key_ref"),
+    ("decisions: {timeout_seconds: 0}", "decisions.timeout_seconds"),
+    ("decisions: {max_questions: 0}", "decisions.max_questions"),
+    ("decisions: {max_questions: 129}", "decisions.max_questions"),
+    ("decisions: {context_budget_tokens: 0}", "decisions.context_budget_tokens"),
+    ("decisions: {context_budget_tokens: 1000, question_budget_tokens: 2000}",
+     "question_budget_tokens"),
+    ("decisions: {max_calls_per_run: -1}", "decisions.max_calls_per_run"),
+    ("decisions: {max_calls_per_day: 10001}", "decisions.max_calls_per_day"),
+    ("decisions: {unexpected: true}", "decisions: unknown key"),
+    ("decisions: {enabled: true, enabled: false}", "duplicate"),
     ("identity: {projects: {'/home/project': work}}", "identity.projects"),
     ("identity: {personas: {work: '../other'}}", "identity.personas"),
     ("identity: {projects: {project: 'C:\\work'}}", "identity.projects"),
@@ -114,6 +142,42 @@ def test_invalid_configuration(tmp_path, text, field):
     with pytest.raises(ConfigError) as exc:
         load_config(tmp_path, environ={})
     assert field in str(exc.value)
+
+
+def test_decisions_configuration_and_inference_secret_separation(tmp_path):
+    key_name = "AUTOLEARN_INFERENCE_KEY"
+    write_config(tmp_path, f"""
+decisions:
+  enabled: true
+  model: go-jev-1.14
+  base_url: 'http://127.0.0.1:4000/'
+  key_ref: env:{key_name}
+  timeout_seconds: 4
+  max_questions: 3
+  context_budget_tokens: 3000
+  question_budget_tokens: 800
+  max_calls_per_run: 2
+  max_calls_per_day: 5
+""")
+    config = load_config(tmp_path, environ={
+        "AUTOLEARN_DECISIONS_MODEL": "other-alias",
+        "AUTOLEARN_DECISIONS_MAX_QUESTIONS": "2",
+    })
+    decisions = config.decisions
+    assert decisions.enabled is True
+    assert decisions.model == "other-alias"
+    assert decisions.base_url == "http://127.0.0.1:4000"
+    assert decisions.timeout_seconds == 4
+    assert decisions.max_questions == 2
+    assert decisions.context_budget_tokens == 3000
+    assert decisions.question_budget_tokens == 800
+    assert decisions.max_calls_per_run == 2
+    assert decisions.max_calls_per_day == 5
+    assert decisions.key_ref.resolve({key_name: "synthetic-inference"}).reveal() == (
+        "synthetic-inference"
+    )
+    assert key_name not in repr(decisions.key_ref)
+    assert "synthetic-inference" not in repr(decisions)
 
 
 def test_read_cache_policy_with_explicit_ttl_and_loopback_origin(tmp_path):
