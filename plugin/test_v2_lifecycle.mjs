@@ -37,6 +37,7 @@ function make(overrides = {}) {
     now: clock.now,
     checkpoint: overrides.checkpoint,
     maxSessions: overrides.maxSessions,
+    maxConversationBytes: overrides.maxConversationBytes,
     log: () => {},
   })
   return { lc, clock }
@@ -376,4 +377,26 @@ test("compaction for a session first seen mid-stream still opens a recall sectio
 test("sliceHash is stable and content-sensitive", () => {
   assert.equal(sliceHash("a\nb"), sliceHash("a\nb"))
   assert.notEqual(sliceHash("a\nb"), sliceHash("a\nc"))
+})
+
+test("A14 byte ceiling caps the buffered conversation and keeps the newest turn", () => {
+  const { lc } = make({ maxConversationBytes: 100 })
+  lc.handle(created("root"))
+  for (let i = 0; i < 8; i++) lc.append("root", "assistant", `chunk-${i}-` + "x".repeat(30))
+  lc.append("root", "assistant", "NEWEST-TURN-MARKER")
+  const buffer = lc.state("root").buffer
+  const bytes = buffer.reduce((n, m) => n + Buffer.byteLength(m.content, "utf8"), 0)
+  assert.ok(bytes <= 100, `buffer ${bytes} exceeds ceiling`)
+  assert.equal(buffer.at(-1).content, "NEWEST-TURN-MARKER")
+  assert.ok(!buffer.some((m) => m.content.startsWith("chunk-0-")), "oldest turns dropped")
+})
+
+test("A14 byte ceiling still bounds one oversized message", () => {
+  const { lc } = make({ maxConversationBytes: 24 })
+  lc.handle(created("root"))
+  lc.append("root", "assistant", "x".repeat(200) + "TAIL")
+  const buffer = lc.state("root").buffer
+  assert.equal(buffer.length, 1)
+  assert.ok(Buffer.byteLength(buffer[0].content, "utf8") <= 24)
+  assert.ok(buffer[0].content.endsWith("TAIL"))
 })
