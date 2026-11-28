@@ -1,0 +1,8 @@
+# Skills the approver may publish or reject.
+#
+# One skill slug per line. Blank lines and lines starting with '#' are ignored.
+# This file is read-only for the approver: the service never edits its own
+# allowlist. It ships empty on purpose, so nothing is approved until an
+# operator reviews and lists a managed autolearn skill here.
+#
+# example-skill
