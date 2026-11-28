@@ -31,7 +31,7 @@ uv run $AL/improve.py <command>       # behavioral rules + AGENTS.md escalation
 
 | Command | Purpose |
 |---------|---------|
-| `skill create <name> "<desc>" --patterns "<slugs>"` | Create a skill (recurrence gate REQUIRED — reviewer.md Step 7) |
+| `skill create <name> "<desc>" --patterns "<slugs>" [--recurrence-evidence "<terms>"]` | Create a skill (recurrence gate REQUIRED — reviewer.md Step 7; `--recurrence-evidence` is required when `skills.backend: litellm`) |
 | `skill patch <name> "<section>" "<content>"` | Patch an existing skill (no gate) |
 | `skill archive <name>` | Archive a skill (never delete) |
 | `skill list` / `skill usage` | List skills / show usage telemetry |
@@ -66,7 +66,7 @@ uv run $AL/improve.py <command>       # behavioral rules + AGENTS.md escalation
 | `status` | Session start | Show all rules and counts |
 | `due` | Session end or `/improve` | Show pending escalations |
 | `escalate --dry-run` | Escalation due | Preview what would be written where |
-| `escalate --apply` | Escalation due | Write rules to the right AGENTS.md + confirm in one step |
+| `escalate --apply` | Escalation due | Write rules to the right AGENTS.md + confirm in one step (LiteLLM mode records proposal-only and never writes AGENTS.md) |
 | `confirm <id> --scope global\|local` | After a manual AGENTS.md write | Mark rule as written |
 | `history <id>` | Debugging | Full observation history |
 | `domains` | Reference | List the domain taxonomy |

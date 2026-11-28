@@ -13,6 +13,7 @@ See [A07 knowledge scope](knowledge-scope.md) for the per-category centralizatio
 See [A08 Skills Hub](skills-hub.md) for the native `/skill-hub/*` adapter, SKILL.md/ZIP contract, conflict handling and A09/A10 handoffs.
 See [A09 approval service](approver.md) for the isolated administrator service, allowlist, review catalog, revision binding and failure behavior.
 See [A10 automatic skill sync](skill-sync.md) for authorized catalog/detail/archive synchronization, managed-vs-manual protection, atomic swap, last-good recovery, CLI/exit codes and the OpenCode V2 reload finding.
+See [A11 learning continuity](learning-lifecycle.md) for the local/LiteLLM learning matrix, recurrence and skill budgets, memory-vs-skill decisions, AGENTS.md proposal-only policy and fail-closed behavior.
 
 ## Persistence inventory
 
