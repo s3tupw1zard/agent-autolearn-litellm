@@ -207,6 +207,40 @@ class Approver:
             return None
         return "unknown_operation"
 
+    def _existing_problem(
+        self,
+        hub: SkillsHub,
+        detail: SubmissionDetail,
+        operation: Any,
+        name: str,
+    ) -> str | None:
+        """Check the published skill, not only the submission's base snapshot."""
+
+        existing = hub.get_skill(name)
+        if operation == "create":
+            if existing is None:
+                return None
+            if existing.get("created_by") == "autolearn":
+                return "existing_skill"
+            return "unmanaged_existing"
+        if operation == "update":
+            if not isinstance(existing, dict):
+                return "missing_base"
+            if existing.get("name") != name:
+                return "base_mismatch"
+            if existing.get("created_by") != "autolearn":
+                return "unmanaged_base"
+            if existing.get("archived") is True:
+                return "archived_base"
+            submission = detail.submission
+            if (
+                submission.get("base_skill_id") != existing.get("id")
+                or submission.get("base_updated_at") != existing.get("updated_at")
+            ):
+                return "stale_base"
+            return None
+        return "unknown_operation"
+
     def _reload_quietly(self, hub: SkillsHub, submission_id: str) -> None:
         try:
             fresh = hub.get_submission(submission_id)
@@ -348,6 +382,12 @@ class Approver:
                 return decision(
                     "unchanged", (f"already_{previous['decision']}",)
                 )
+
+            existing_problem = self._existing_problem(
+                hub, detail, operation, name
+            )
+            if existing_problem is not None:
+                return decision("held", (existing_problem,))
 
             if not submission.get("has_archive", False):
                 if dry_run:
