@@ -2,6 +2,8 @@
 
 Commands:
   memory add/remove/list/strengths   Manage persistent memory
+  memory status                     Inspect the authoritative memory backend
+  queue flush/status                 Replay or inspect pending LiteLLM writes
   user add/remove/list               Manage user profile
   skill create/patch/archive/list    Manage agent-created skills
   skill usage                        Show skill usage telemetry
@@ -70,6 +72,7 @@ import inspector_server
 from config import AutolearnConfig, ConfigError, load_config as load_backend_config
 from litellm_memory import RecordError
 from litellm_transport import LiteLLMError
+from memory_queue import MemoryQueue
 from recall import STALE_NOTICE, compose_remote
 from recall_cache import RecallCache
 from storage import (
@@ -77,6 +80,7 @@ from storage import (
     MemoryBackend,
     SkillsBackend,
     open_memory_backend,
+    open_remote_memory,
     open_skills_backend,
     require_local_backend,
 )
@@ -718,15 +722,36 @@ def backend_config() -> AutolearnConfig:
     return load_backend_config(DATA_HOME, legacy_config=CONFIG_FILE)
 
 
+def memory_project() -> str:
+    return os.environ.get("AGENT_PROJECT_NAME", "global")
+
+
+def legacy_sync_configured() -> bool:
+    return bool(os.environ.get("AUTOLEARN_SYNC_API_KEY"))
+
+
+def require_no_legacy_sync() -> None:
+    if legacy_sync_configured():
+        raise ConfigError("LiteLLM memory requires legacy sync to be stopped; unset AUTOLEARN_SYNC_API_KEY")
+
+
+def require_legacy_memory() -> None:
+    if backend_config().memory.backend == "litellm":
+        raise ConfigError("legacy sync cannot transfer files while LiteLLM memory is authoritative")
+
+
 def memory_registry(*, initialize=False, local_only=False) -> MemoryBackend:
     config = backend_config()
     if local_only:
         require_local_backend(config, "memory")
+    if config.memory.backend == "litellm":
+        require_no_legacy_sync()
     if initialize and config.memory.backend == "local":
         ensure_dirs()
     return open_memory_backend(
-        config, ACTIVE_PERSONA_DIR, project=os.environ.get("AGENT_PROJECT_NAME", "global"),
+        config, ACTIVE_PERSONA_DIR, project=memory_project(),
         on_write=RecallCache(DATA_HOME).invalidate if config.memory.backend == "litellm" else None,
+        queue=MemoryQueue(DATA_HOME, ACTIVE_PERSONA) if config.memory.backend == "litellm" else None,
     )
 
 
@@ -778,6 +803,54 @@ def cmd_memory_list(args):
         print(f"  {i}. {r['text']}")
     total = len(reg.load())
     print(f"\nTotal: {len(records)} active entries (registry: {total} total incl. evicted)")
+
+
+def cmd_memory_status(args):
+    config = backend_config()
+    print(json.dumps({
+        "backend": config.memory.backend,
+        "scope": config.memory.scope,
+        "persona": ACTIVE_PERSONA,
+        "mapped_persona": config.identity.personas.get(ACTIVE_PERSONA, ACTIVE_PERSONA),
+        "project": memory_project(),
+        "legacy_sync_configured": legacy_sync_configured(),
+        "legacy_sync_blocked": config.memory.backend == "litellm",
+        "queue": MemoryQueue(DATA_HOME, ACTIVE_PERSONA).status(),
+    }))
+
+
+def cmd_queue_status(args):
+    print(json.dumps(MemoryQueue(DATA_HOME, ACTIVE_PERSONA).status()))
+
+
+def cmd_queue_flush(args):
+    config = backend_config()
+    require_no_legacy_sync()
+    if config.memory.backend != "litellm":
+        raise ConfigError("queue flush requires memory.backend=litellm")
+    backends = {}
+
+    def replay(write):
+        lane = write.get("project")
+        if not isinstance(lane, str) or not lane:
+            raise ConfigError("memory queue: invalid project label")
+        if lane not in backends:
+            backends[lane] = open_remote_memory(
+                config, ACTIVE_PERSONA_DIR, project=lane, on_write=RecallCache(DATA_HOME).invalidate,
+            )
+        try:
+            backends[lane].replay_write(write)
+        except RecordError:
+            raise ConfigError("memory queue: invalid queued record") from None
+
+    try:
+        report = MemoryQueue(DATA_HOME, ACTIVE_PERSONA).flush(replay)
+    finally:
+        for backend in backends.values():
+            backend.close()
+    print(json.dumps(report))
+    if any(item["outcome"] != "applied" for item in report["results"]):
+        sys.exit(1)
 
 
 def cmd_memory_strengths(args):
@@ -877,12 +950,13 @@ def cmd_memory_compose(args):
         return
     context = sys.stdin.read(8192) if args.context_stdin else args.context or ""
     if config.memory.backend == "litellm":
+        require_no_legacy_sync()
         if args.session is not None and not 1 <= len(args.session) <= 256:
             raise ConfigError("memory compose: session identifier must contain 1–256 characters")
         try:
             md, stale = compose_remote(
                 config, DATA_HOME, ACTIVE_PERSONA_DIR.name,
-                os.environ.get("AGENT_PROJECT_NAME", "global"), args.session, context,
+                memory_project(), args.session, context,
             )
         except (OSError, sqlite3.Error):
             raise ConfigError("memory recall cache unavailable") from None
@@ -2185,6 +2259,7 @@ def encrypt_local_file(master_key: bytes, persona_id: str, rel_path: str) -> dic
 # @spec SYNC-PROTO-004, SYNC-PROTO-005, SYNC-PROTO-006
 def cmd_sync_push(args):
     """Encrypt all local files and upload them to the sync server."""
+    require_legacy_memory()
     ensure_dirs()
     if not SALT_FILE.exists():
         raise SystemExit("Not logged in. Run `autolearn sync login` first.")
@@ -2250,6 +2325,7 @@ def merge_observations(local_text: str, remote_text: str) -> str:
 # @spec SYNC-PROTO-007, SYNC-PROTO-008, SYNC-PROTO-009, SYNC-PROTO-010
 def cmd_sync_pull(args):
     """Download encrypted blobs, decrypt locally, and merge."""
+    require_legacy_memory()
     ensure_dirs()
     if not SALT_FILE.exists():
         raise SystemExit("Not logged in. Run `autolearn sync login` first.")
@@ -2284,6 +2360,8 @@ def cmd_sync_pull(args):
 
     for rec in files:
         rel_path = rec["key"]
+        if rel_path not in SYNC_FILES:
+            continue
         file_key = sync_crypto.derive_file_key(persona_key, rel_path)
         try:
             remote_plaintext = sync_crypto.decrypt(file_key, rec["nonce"], rec["ciphertext"])
@@ -2374,6 +2452,7 @@ def main():
     mem_rm = mem_sub.add_parser("remove", help="Remove entries matching keyword")
     mem_rm.add_argument("keyword", help="Keyword to match")
     mem_sub.add_parser("list", help="List all memory entries")
+    mem_sub.add_parser("status", help="Show authoritative backend and legacy-sync status")
     mem_sub.add_parser("strengths", help="Show reinforcement statistics")
     mem_strength = mem_sub.add_parser("strengthen", help="Reinforce an existing memory (agent semantic dedup)")
     mem_strength.add_argument("keyword", help="Keyword matching the entry to strengthen")
@@ -2385,6 +2464,11 @@ def main():
     mem_context.add_argument("--context-stdin", action="store_true", help=argparse.SUPPRESS)
     mem_compose.add_argument("--session", help="Session identifier for the LiteLLM snapshot")
     mem_compose.add_argument("--backend-only", action="store_true", help=argparse.SUPPRESS)
+
+    queue = sub.add_parser("queue", help="Inspect or replay local LiteLLM writes", parents=[persona_parent])
+    queue_sub = queue.add_subparsers(dest="subcommand")
+    queue_sub.add_parser("status", help="Show pending writes and terminal outcomes")
+    queue_sub.add_parser("flush", help="Replay pending writes to the verified LiteLLM lanes")
 
     usr = sub.add_parser("user", help="Manage user profile", parents=[persona_parent])
     usr_sub = usr.add_subparsers(dest="subcommand")
@@ -2552,6 +2636,7 @@ def main():
             "add": cmd_memory_add,
             "remove": cmd_memory_remove,
             "list": cmd_memory_list,
+            "status": cmd_memory_status,
             "strengths": cmd_memory_strengths,
             "strengthen": cmd_memory_strengthen,
             "weaken": cmd_memory_weaken,
@@ -2561,6 +2646,10 @@ def main():
             "add": cmd_user_add,
             "remove": cmd_user_remove,
             "list": cmd_user_list,
+        },
+        "queue": {
+            "status": cmd_queue_status,
+            "flush": cmd_queue_flush,
         },
         "skill": {
             "create": cmd_skill_create,
@@ -2665,7 +2754,7 @@ def main():
 
     # Fail closed before ensure_dirs can initialise or migrate the local store.
     # These commands use local stores or unscoped persona artifacts.
-    uses_memory = args.command in ("memory", "user", "retention", "ui") or fn in (
+    uses_memory = args.command in ("memory", "queue", "user", "retention", "ui") or fn in (
         cmd_topics_scan, cmd_curator_run,
     )
     uses_skills = args.command in ("skill", "curator", "ui")
@@ -2683,7 +2772,11 @@ def main():
             remote_memory = uses_memory and config.memory.backend == "litellm"
             if uses_skills:
                 require_local_backend(config, "skills")
-        if not remote_memory and not (fn is cmd_memory_compose and args.backend_only):
+        owns_initialization = fn in (
+            cmd_memory_status, cmd_sync_push, cmd_sync_pull,
+            cmd_queue_status, cmd_queue_flush,
+        ) or (fn is cmd_memory_compose and args.backend_only)
+        if not remote_memory and not owns_initialization:
             ensure_dirs()
         fn(args)
     except ConfigError as exc:

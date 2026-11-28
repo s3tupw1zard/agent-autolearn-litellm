@@ -11,6 +11,7 @@ from hashlib import sha256
 
 from config import AutolearnConfig, ConfigError
 from litellm_transport import ErrorKind, LiteLLMError, LiteLLMTransport
+from memory_queue import MemoryQueue, QueuedWriteError, is_temporary
 from registry import new_record, slugify_text, today
 
 
@@ -157,6 +158,7 @@ class LiteLLMMemoryBackend:
     def __init__(
         self, config: AutolearnConfig, persona: str, project: str = "global",
         *, on_write: Callable[[], None] | None = None, deadline: float | None = None,
+        queue: MemoryQueue | None = None,
     ):
         if not _text(persona) or not _text(project):
             raise ConfigError("memory identity: expected non-empty persona and project labels")
@@ -170,6 +172,10 @@ class LiteLLMMemoryBackend:
         self._on_write = on_write
         self._deadline = deadline
         self._transport = LiteLLMTransport(config)
+        self._queue = queue
+        self._key_ref = config.litellm.storage_key_ref
+        self._origin = config.litellm.base_url
+        self._queue_target = _digest([self._origin, self._mode, self._persona, self._project])
 
     def close(self) -> None:
         self._transport.close()
@@ -372,17 +378,24 @@ class LiteLLMMemoryBackend:
         record = self.get(slugify_text(text))
         return record if record is not None and record["text"].strip() == text.strip() else None
 
-    def _create(self, scope: _Scope, key: str, value: str, data: dict) -> _Row:
+    @staticmethod
+    def _create_body(scope: _Scope, key: str, value: str, data: dict) -> dict:
         body = {
             "key": key, "value": value, "metadata": {"schema_version": 1, "record": data},
             "user_id": scope.user, "team_id": scope.team,
         }
         if len(_json(body)) > _MAX_REQUEST_BYTES:
             raise RecordError("LiteLLM memory: request exceeds the byte limit")
+        return body
+
+    def _create(self, scope: _Scope, key: str, value: str, data: dict) -> tuple[_Row, bool]:
+        body = self._create_body(scope, key, value, data)
         try:
             wire = self._request("POST", _MEMORY, body=body, idempotent=True)
         except LiteLLMError as error:
             if error.status != 409:
+                if self._queue is not None and is_temporary(error):
+                    self._enqueue(self._principal(scope), data, event="/evt/" in key, cause=error)
                 raise
         else:
             row = self._decode(wire, scope, key)
@@ -390,25 +403,134 @@ class LiteLLMMemoryBackend:
                 raise LiteLLMError(ErrorKind.PROTOCOL)
             if row.value != value or _json(row.data) != _json(data):
                 raise LiteLLMError(ErrorKind.PROTOCOL)
-            return row
+            return row, True
         row = self._fetch(key, scope, after_conflict=True)
         if row is None or ("/evt/" in key and row.owner != scope.user):
             raise ConflictError()
         if row.value != value or _json(row.data) != _json(data):
             raise ConflictError()
-        return row
+        return row, False
+
+    def _credential_id(self) -> str:
+        secret = self._key_ref.resolve()
+        if secret is None:
+            raise ConfigError("memory queue: storage credential is unavailable")
+        return _digest([self._origin, self._mode, secret.reveal()])
+
+    @staticmethod
+    def _principal(scope: _Scope) -> str:
+        return _digest([scope.user, scope.team])
+
+    def _remember_scope(self, scope: _Scope) -> None:
+        if self._queue is not None:
+            self._queue.remember(self._credential_id(), self._principal(scope))
+
+    def _enqueue(self, principal: str, data: dict, *, event: bool, cause: LiteLLMError) -> None:
+        self._queue.enqueue({
+            "target": self._queue_target, "project": self._project, "principal": principal,
+            "event": event, "data": data,
+        })
+        raise QueuedWriteError(cause) from None
+
+    def replay_write(self, write: dict) -> None:
+        """Verify the original scope and replay the exact base or causal event."""
+        if write.get("target") != self._queue_target:
+            raise ConfigError("memory queue: queued write belongs to a different proxy or identity mapping")
+        scope = self._scope()
+        if write.get("principal") != self._principal(scope):
+            raise ConfigError("memory queue: authenticated identity differs from queued write")
+        data = write.get("data")
+        event = write.get("event")
+        if not isinstance(data, dict) or not _text(data.get("id")) or type(event) is not bool:
+            raise ConfigError("memory queue: invalid write entry")
+        if not event:
+            key, value = self._record_address(scope, data)
+            current = self._fetch(key, scope, after_conflict=True)
+            if current is None:
+                self._create(scope, key, value, data)
+                current = self._fetch(key, scope, after_conflict=True)
+            if current is None or current.value != value or _json(current.data) != _json(data):
+                raise ConflictError()
+            return
+        if not self._valid_event(data):
+            raise ConfigError("memory queue: invalid learning event")
+        state = self._state(data["id"], scope)
+        if state is None or state.row.generation != data["generation"]:
+            raise ConflictError()
+        self._assert_owner(scope, state.row)
+        key = f"{state.row.key}/evt/{_digest(data)}"
+        current = self._fetch(key, scope, after_conflict=True)
+        if current is not None:
+            if current.owner != scope.user or _json(current.data) != _json(data):
+                raise ConflictError()
+            return
+        for field, change in data.get("fields", {}).items():
+            if state.heads.get(field, []) != change["parents"]:
+                raise ConflictError()
+        self._create(scope, key, "", data)
+        confirmed = self._fetch(key, scope, after_conflict=True)
+        if confirmed is None or confirmed.owner != scope.user or _json(confirmed.data) != _json(data):
+            raise ConflictError()
+        # Surface a newly visible concurrent conflict rather than reporting success.
+        updated = self._state(data["id"], scope)
+        if updated is None or updated.row.generation != data["generation"]:
+            raise ConflictError()
 
     def _create_record(self, scope: _Scope, record: dict) -> _Record:
+        key, value = self._record_address(scope, record)
+        row, _ = self._create(scope, key, value, record)
+        return _Record(row.data, row.generation)
+
+    def _record_address(self, scope: _Scope, record: dict) -> tuple[str, str]:
         if not isinstance(record.get("text"), str) or not self._matches_namespace(record, scope.project):
             raise RecordError("LiteLLM memory: invalid record text or namespace")
-        row = self._create(scope, self._key(scope, record.get("id")), record["text"], record)
-        return _Record(row.data, row.generation)
+        return self._key(scope, record.get("id")), record["text"]
+
+    def _labeled(self, record: dict) -> dict:
+        return dict(record, persona=self._persona, project=self._project)
+
+    def import_record(self, record: dict, *, dry_run: bool = False) -> str:
+        """Import a materialized registry record without merging into an occupied key."""
+        scope = self._scope()
+        key, value = self._record_address(scope, record)
+        record = self._labeled(record)
+        canonical = _json(record)
+        self._create_body(scope, key, value, record)
+        current = self._state(record["id"], scope)
+        if current is not None:
+            if _json(self._labeled(current.record)) != canonical:
+                raise ConflictError()
+            return "identical"
+        if dry_run:
+            return "would-create"
+        self._remember_scope(scope)
+        _, created = self._create(scope, key, value, record)
+        current = self._state(record["id"], scope)
+        if current is None:
+            raise LiteLLMError(ErrorKind.PROTOCOL)
+        if _json(self._labeled(current.record)) != canonical:
+            raise ConflictError()
+        return "created" if created else "identical"
+
+    def export_records(self) -> list[dict]:
+        return [self._labeled(record) for record in self.load()]
 
     def add(self, text: str, type: str = "memory", pinned: bool = False,
             topics: list[str] | None = None) -> dict:
         record = new_record(text, type, pinned=pinned, topics=topics)
-        scope = self._scope()
-        state = self._state(record["id"], scope)
+        scope = None
+        try:
+            scope = self._scope()
+            state = self._state(record["id"], scope)
+        except LiteLLMError as error:
+            if self._queue is not None and is_temporary(error):
+                principal = self._principal(scope) if scope is not None else self._queue.remembered(self._credential_id())
+                if principal is not None:
+                    if len(_json(record)) > _MAX_REQUEST_BYTES:
+                        raise RecordError("LiteLLM memory: request exceeds the byte limit") from None
+                    self._enqueue(principal, record, event=False, cause=error)
+            raise
+        self._remember_scope(scope)
         if state is None:
             return self._create_record(scope, record)
         if any(state.row.data.get(field) != record[field] for field in ("text", "type", "topics", "pinned")):

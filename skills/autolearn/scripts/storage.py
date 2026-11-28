@@ -10,6 +10,7 @@ from typing import Literal, Protocol
 
 from config import AutolearnConfig, ConfigError
 from litellm_memory import LiteLLMMemoryBackend
+from memory_queue import MemoryQueue
 from registry import MemoryRegistry
 
 
@@ -121,11 +122,20 @@ def _require_storage_settings(config: AutolearnConfig, family: str) -> None:
 def open_memory_backend(
     config: AutolearnConfig, persona_dir: Path, *, project: str = "global",
     on_write: Callable[[], None] | None = None,
+    queue: MemoryQueue | None = None,
 ) -> MemoryBackend:
     if config.memory.backend == "local":
         return MemoryRegistry(persona_dir)
+    return open_remote_memory(config, persona_dir, project=project, on_write=on_write, queue=queue)
+
+
+def open_remote_memory(
+    config: AutolearnConfig, persona_dir: Path, *, project: str,
+    on_write: Callable[[], None] | None = None,
+    queue: MemoryQueue | None = None,
+) -> LiteLLMMemoryBackend:
     _require_storage_settings(config, "memory")
-    return LiteLLMMemoryBackend(config, Path(persona_dir).name, project, on_write=on_write)
+    return LiteLLMMemoryBackend(config, Path(persona_dir).name, project, on_write=on_write, queue=queue)
 
 
 def open_skills_backend(

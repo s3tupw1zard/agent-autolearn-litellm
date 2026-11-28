@@ -418,7 +418,8 @@ def test_cli_uses_project_scope_without_local_initialization(make_backend, tmp_p
     result = run("topics", "scan")
     assert result.returncode == 1
     assert "requires the local memory backend" in result.stderr
-    assert [path.name for path in tmp_path.iterdir()] == ["memory.md"]
+    assert {path.name for path in tmp_path.iterdir()} == {"memory.md", ".memory-queue"}
+    assert not (tmp_path / "personas").exists()
     assert (tmp_path / "memory.md").read_text() == "- Local only, keep untouched\n"
 
     def compose():
