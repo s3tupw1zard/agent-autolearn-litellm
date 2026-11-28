@@ -97,3 +97,45 @@ test("recall project selection separates locations with the same basename", () =
   assert.equal(recallProject("/first/project", "/raw/path"), undefined)
   assert.equal(recallProject(undefined), undefined)
 })
+
+test("a replayed compaction after restart cannot inject a second recall block", async () => {
+  let saved = {}
+  const makeHook = (sections) => createRecallHook({
+    backend: "litellm", project: "work",
+    fetchContext: async () => ({ ok: true, text: "Remote-only record" }),
+    sections,
+    persist: state => { saved = state },
+  })
+
+  const sessions = new Map()
+  const hook = makeHook(sessions)
+  const first = request()
+  await hook.context(first)
+  assert.equal(first.system.length, 2)
+  // Compaction ends the section; its sequence is persisted, but `started` is
+  // intentionally not persisted: the next dispatch after a restart must get
+  // the block again (recall is transient).
+  hook.endSection("session-a", 7)
+  assert.deepEqual(saved, { "session-a": 7 })
+
+  // Restart: a fresh hook restores the last sequence from the checkpoint.
+  const restored = new Map(Object.entries(saved).map(([sid, sequence]) => [sid, { sequence, started: false }]))
+  const restarted = makeHook(restored)
+  // The service replays the durable compaction event at the same sequence;
+  // it must be ignored, not reset the section a second time.
+  restarted.endSection("session-a", 7)
+  const afterRestart = request()
+  await restarted.context(afterRestart)
+  assert.equal(afterRestart.system.length, 2, "exactly one injection after restart")
+  const again = request()
+  await restarted.context(again)
+  assert.equal(again.system.length, 1, "no second injection in the same section")
+
+  // A genuinely newer compaction opens a new section for the next dispatch.
+  restarted.endSection("session-a", 8)
+  const nextSection = request()
+  await restarted.context(nextSection)
+  assert.equal(nextSection.system.length, 2)
+  assert.deepEqual(saved, { "session-a": 8 })
+})
+
