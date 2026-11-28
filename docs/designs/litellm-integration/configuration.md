@@ -122,11 +122,8 @@ templates and patching, discovery links, wiki/provenance and usage counters.
 
 ## A03 transport handoff
 
-Use the validated proxy origin, per-role `SecretRef` and bounded settings from
-`config.py` with the pinned [1.111.0 contracts](contracts.md). Verify scoped
-route grants and response schemas, bound response sizes and timeouts, prevent
-credential forwarding on redirects, and test bounded, operation-specific
-retries (including `429`/`Retry-After`) with synthetic credentials and a fake
-transport. Gate activation on proven deployment permissions and the separate
-storage/legacy-sync ownership decision. A04 owns event persistence and
-consolidation; A09 owns the isolated approval service.
+The [A03 transport](transport.md) consumes these settings directly. It can be
+used explicitly by a Python caller, but selecting a backend still does not
+instantiate it. Gate activation on proven deployment permissions and the
+separate storage/legacy-sync ownership decision. A04 owns event persistence
+and consolidation; A09 owns the isolated approval service.

@@ -5,6 +5,7 @@ Autolearn currently learns into local files and SQLite indexes. Its optional enc
 This is a source inventory at Autolearn `0b32181`, not a design for changing the learning loop. `A` below means `$AUTOLEARN_HOME` (default `~/.autolearn`); `P` means `A/personas/<persona>`. In tables, Python filenames resolve under [`skills/autolearn/scripts/`](../../../skills/autolearn/scripts/); plugin filenames resolve under [`plugin/`](../../../plugin/). Line numbers refer to that baseline. **CLI** includes Python invoked by the plugin or a reviewer; **Plugin** identifies direct JS or shell-wrapper writes; **Agent** identifies reviewer, observer or curator writes that do not necessarily pass through a storage API.
 
 See [A02 configuration and storage interfaces](configuration.md) for the implemented settings, local adapters and remaining direct paths.
+See [A03 HTTP transport](transport.md) for the shared client contract for A04 and A08.
 
 ## Persistence inventory
 
