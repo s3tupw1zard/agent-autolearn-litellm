@@ -79,6 +79,20 @@ class LiteLLMConfig:
 
 
 @dataclass(frozen=True)
+class DecisionsConfig:
+    enabled: bool = False
+    model: str | None = None
+    base_url: str | None = None
+    key_ref: SecretRef | None = field(default=None, repr=False)
+    timeout_seconds: float = 10
+    max_questions: int = 4
+    context_budget_tokens: int = 4000
+    question_budget_tokens: int = 1000
+    max_calls_per_run: int = 1
+    max_calls_per_day: int = 20
+
+
+@dataclass(frozen=True)
 class IdentityConfig:
     personas: Mapping[str, str]
     projects: Mapping[str, str]
@@ -102,6 +116,7 @@ class AutolearnConfig:
     litellm: LiteLLMConfig
     identity: IdentityConfig
     budgets: BudgetConfig
+    decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
 
 
 class _EnvOverride(str):
@@ -198,11 +213,11 @@ def _number(value, field_name: str, lower: int | float, upper: int | float, *, k
     return kind(value)
 
 
-def validate_litellm_origin(value) -> str | None:
+def validate_litellm_origin(value, *, field: str = "litellm.base_url") -> str | None:
     """Return a canonical proxy origin, or None for an unset origin."""
     if value is None:
         return None
-    error = "litellm.base_url: expected an HTTPS origin (HTTP only for loopback)"
+    error = f"{field}: expected an HTTPS origin (HTTP only for loopback)"
     if not isinstance(value, str) or not re.fullmatch(r"[\x21-\x7e]+", value):
         raise ConfigError(error)
     if any(char in value for char in "\\?#%"):
@@ -234,15 +249,55 @@ def validate_litellm_origin(value) -> str | None:
     return f"{url.scheme}://{authority}"
 
 
-def _secret_ref(value, role: str) -> SecretRef | None:
+def _secret_ref(value, role: str, *, field: str | None = None) -> SecretRef | None:
     if value is None:
         return None
+    label = field or f"litellm.{role}_key_ref"
     prefix = f"AUTOLEARN_LITELLM_{role.upper()}_KEY"
     if isinstance(value, str) and re.fullmatch(rf"env:{prefix}(?:_[A-Z0-9_]+)?", value):
         name = value.removeprefix("env:")
         if not {"ADMIN", "MASTER", "REF"}.intersection(name.split("_")):
             return SecretRef(name)
-    raise ConfigError(f"litellm.{role}_key_ref: expected a role-specific environment reference")
+    raise ConfigError(f"{label}: expected a role-specific environment reference")
+
+
+def _inference_ref(value) -> SecretRef | None:
+    """Accept only the model/inference role, never the storage role."""
+    if value is None:
+        return None
+    accepted = (
+        r"AUTOLEARN_LITELLM_MODEL_KEY(?:_[A-Z0-9_]+)?",
+        r"AUTOLEARN_INFERENCE_KEY(?:_[A-Z0-9_]+)?",
+    )
+    if isinstance(value, str) and any(
+        re.fullmatch(rf"env:{pattern}", value) for pattern in accepted
+    ):
+        name = value.removeprefix("env:")
+        if not {"ADMIN", "MASTER", "REF", "STORAGE"}.intersection(name.split("_")):
+            return SecretRef(name)
+    raise ConfigError("decisions.key_ref: expected an inference-role environment reference")
+
+
+def _flag(value, field_name: str) -> bool:
+    if isinstance(value, _EnvOverride):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes"}:
+            return True
+        if normalized in {"false", "0", "no"}:
+            return False
+    elif type(value) is bool:
+        return value
+    raise ConfigError(f"{field_name}: expected a boolean")
+
+
+def _model_alias(value, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, _EnvOverride):
+        value = str(value)
+    if not isinstance(value, str) or not re.fullmatch(r"[\x21-\x7e]{1,200}", value):
+        raise ConfigError(f"{field_name}: expected a model alias")
+    return value
 
 
 def _identity_map(value, field_name: str) -> Mapping[str, str]:
@@ -280,6 +335,38 @@ def _budgets(raw: dict, legacy: dict, env: Mapping[str, str]) -> BudgetConfig:
     })
 
 
+def _decisions(raw: dict, env: Mapping[str, str]) -> DecisionsConfig:
+    values = _section(raw, "decisions", DecisionsConfig(), env)
+    context_budget = _number(
+        values["context_budget_tokens"], "decisions.context_budget_tokens", 1, 65_536,
+    )
+    question_budget = _number(
+        values["question_budget_tokens"], "decisions.question_budget_tokens", 1, 32_768,
+    )
+    if question_budget > context_budget:
+        raise ConfigError(
+            "decisions.question_budget_tokens: must not exceed decisions.context_budget_tokens"
+        )
+    return DecisionsConfig(
+        enabled=_flag(values["enabled"], "decisions.enabled"),
+        model=_model_alias(values["model"], "decisions.model"),
+        base_url=validate_litellm_origin(values["base_url"], field="decisions.base_url"),
+        key_ref=_inference_ref(values["key_ref"]),
+        timeout_seconds=_number(
+            values["timeout_seconds"], "decisions.timeout_seconds", 0.1, 120, kind=float,
+        ),
+        max_questions=_number(values["max_questions"], "decisions.max_questions", 1, 128),
+        context_budget_tokens=context_budget,
+        question_budget_tokens=question_budget,
+        max_calls_per_run=_number(
+            values["max_calls_per_run"], "decisions.max_calls_per_run", 0, 100,
+        ),
+        max_calls_per_day=_number(
+            values["max_calls_per_day"], "decisions.max_calls_per_day", 0, 10_000,
+        ),
+    )
+
+
 def load_config(
     home: Path | None = None,
     *,
@@ -291,7 +378,9 @@ def load_config(
     if home is None:
         home = Path(env.get("AUTOLEARN_HOME", Path.home() / ".autolearn"))
     raw = _read_yaml(home / "litellm.yaml")
-    _check_keys(raw, ("memory", "skills", "litellm", "identity", "budgets"), "litellm.yaml")
+    _check_keys(
+        raw, ("memory", "skills", "litellm", "identity", "budgets", "decisions"), "litellm.yaml",
+    )
 
     memory = _section(raw, "memory", MemoryConfig(), env)
     memory_backend = _choice(memory["backend"], "memory.backend", ("local", "litellm"))
@@ -341,4 +430,5 @@ def load_config(
             projects=_identity_map(identity.get("projects", {}), "identity.projects"),
         ),
         budgets=_budgets(raw, legacy, env),
+        decisions=_decisions(raw, env),
     )
