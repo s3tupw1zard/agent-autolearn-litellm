@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from config import AutolearnConfig, ConfigError
+from litellm_memory import LiteLLMMemoryBackend
 from registry import MemoryRegistry
 
 
@@ -102,17 +103,27 @@ def require_local_backend(config: AutolearnConfig, family: Literal["memory", "sk
     selection = config.memory if family == "memory" else config.skills
     if selection.backend == "local":
         return
+    _require_storage_settings(config, family)
+    if family == "memory":
+        raise ConfigError("this command requires the local memory backend")
+    raise ConfigError(f"{family} LiteLLM backend is not available yet")
+
+
+def _require_storage_settings(config: AutolearnConfig, family: str) -> None:
     ref = config.litellm.storage_key_ref
     if ref is None or ref.resolve() is None:
         raise ConfigError(f"{family} LiteLLM backend not configured: storage credential is unavailable")
     if config.litellm.base_url is None:
         raise ConfigError(f"{family} LiteLLM backend not configured: base URL is missing")
-    raise ConfigError(f"{family} LiteLLM backend is not available yet")
 
 
-def open_memory_backend(config: AutolearnConfig, persona_dir: Path) -> MemoryBackend:
-    require_local_backend(config, "memory")
-    return MemoryRegistry(persona_dir)
+def open_memory_backend(
+    config: AutolearnConfig, persona_dir: Path, *, project: str = "global",
+) -> MemoryBackend:
+    if config.memory.backend == "local":
+        return MemoryRegistry(persona_dir)
+    _require_storage_settings(config, "memory")
+    return LiteLLMMemoryBackend(config, Path(persona_dir).name, project)
 
 
 def open_skills_backend(

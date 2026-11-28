@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from config import ConfigError, load_config
+from litellm_memory import LiteLLMMemoryBackend
 from storage import open_memory_backend, open_skills_backend
 
 
@@ -112,9 +113,14 @@ def test_remote_selection_fails_closed_without_affecting_other_backend(tmp_path,
     with settings.open("a") as file:
         file.write("  base_url: https://proxy.example\n")
     config = load_config(tmp_path, environ={})
-    with pytest.raises(ConfigError, match=rf"{family}.*not available yet") as error:
-        selected(config)
-    assert "storage-fake" not in str(error.value)
+    if family == "memory":
+        backend = selected(config)
+        assert isinstance(backend, LiteLLMMemoryBackend)
+        backend.close()
+    else:
+        with pytest.raises(ConfigError, match=rf"{family}.*not available yet") as error:
+            selected(config)
+        assert "storage-fake" not in str(error.value)
     assert not persona.exists()
     assert not (tmp_path / "skills").exists()
     assert other(config)

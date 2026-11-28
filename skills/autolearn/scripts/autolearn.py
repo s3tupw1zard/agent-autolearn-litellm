@@ -68,6 +68,8 @@ import composer
 import shift
 import inspector_server
 from config import AutolearnConfig, ConfigError, load_config as load_backend_config
+from litellm_memory import RecordError
+from litellm_transport import LiteLLMError
 from storage import (
     LocalSkillsBackend,
     MemoryBackend,
@@ -714,8 +716,15 @@ def backend_config() -> AutolearnConfig:
     return load_backend_config(DATA_HOME, legacy_config=CONFIG_FILE)
 
 
-def memory_registry() -> MemoryBackend:
-    return open_memory_backend(backend_config(), ACTIVE_PERSONA_DIR)
+def memory_registry(*, initialize=False, local_only=False) -> MemoryBackend:
+    config = backend_config()
+    if local_only:
+        require_local_backend(config, "memory")
+    if initialize and config.memory.backend == "local":
+        ensure_dirs()
+    return open_memory_backend(
+        config, ACTIVE_PERSONA_DIR, project=os.environ.get("AGENT_PROJECT_NAME", "global"),
+    )
 
 
 def skills_backend() -> SkillsBackend:
@@ -725,7 +734,10 @@ def skills_backend() -> SkillsBackend:
 def refresh_context():
     """Regenerate memory.context.md after a registry mutation (retention-only ranking)."""
     try:
-        reg = memory_registry()
+        config = backend_config()
+        if config.memory.backend != "local":
+            return  # The shared persona context file has no remote project scope.
+        reg = open_memory_backend(config, ACTIVE_PERSONA_DIR)
         md = composer.compose(reg, set())
         out = ACTIVE_PERSONA_DIR / "memory.context.md"
         tmp = out.with_suffix(out.suffix + f".{os.getpid()}.tmp")
@@ -737,8 +749,7 @@ def refresh_context():
 
 # @spec MI-REG-015, MI-CMP-009
 def cmd_memory_add(args):
-    ensure_dirs()
-    reg = memory_registry()
+    reg = memory_registry(initialize=True)
     rec = reg.add(args.content, "memory")
     refresh_context()
     print(f"Memory updated: {rec['text'][:80]}")
@@ -857,7 +868,7 @@ def cmd_retention_evict(args):
 
 # @spec MI-CMP-001
 def cmd_memory_compose(args):
-    reg = memory_registry()
+    reg = memory_registry(local_only=True)
     ctx = composer.tokens(args.context) if getattr(args, "context", None) else set()
     md = composer.compose(reg, ctx)
     out = ACTIVE_PERSONA_DIR / "memory.context.md"
@@ -870,7 +881,7 @@ def cmd_memory_compose(args):
 
 # @spec MI-SFT-010
 def cmd_topics_scan(args):
-    reg = memory_registry()
+    reg = memory_registry(local_only=True)
     changed = shift.scan(reg, ACTIVE_PERSONA_DIR)
     if not changed:
         print("No new/updated candidates.")
@@ -892,8 +903,7 @@ def cmd_topics_candidates(args):
 
 # @spec KS-MEM-004, KS-MEM-005, MI-REG-015  (user profile now lives in the registry, type="user")
 def cmd_user_add(args):
-    ensure_dirs()
-    reg = memory_registry()
+    reg = memory_registry(initialize=True)
     reg.add(args.content, "user")
     refresh_context()
     print(f"User profile updated: {args.content[:80]}")
@@ -2626,11 +2636,12 @@ def main():
         return
 
     # Fail closed before ensure_dirs can initialise or migrate the local store.
-    # The Inspector and curator still have direct filesystem callers internally.
+    # These commands use local stores or unscoped persona artifacts.
     uses_memory = args.command in ("memory", "user", "retention", "ui") or fn in (
         cmd_topics_scan, cmd_curator_run,
     )
     uses_skills = args.command in ("skill", "curator", "ui")
+    remote_memory = False
     try:
         if uses_memory or uses_skills:
             if (
@@ -2639,14 +2650,19 @@ def main():
             ):
                 raise ConfigError("persona: expected a name inside the local persona store")
             config = backend_config()
-            if uses_memory:
+            if fn in (cmd_ui, cmd_curator_run, cmd_memory_compose, cmd_topics_scan):
                 require_local_backend(config, "memory")
+            remote_memory = uses_memory and config.memory.backend == "litellm"
             if uses_skills:
                 require_local_backend(config, "skills")
-        ensure_dirs()
+        if not remote_memory:
+            ensure_dirs()
         fn(args)
     except ConfigError as exc:
         print(f"Autolearn configuration error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except (LiteLLMError, RecordError) as exc:
+        print(f"Autolearn memory error: {exc}", file=sys.stderr)
         sys.exit(1)
 
 
