@@ -58,17 +58,22 @@ def test_memory_family_commands_never_touch_local_stores(litellm_mode, tmp_path)
     assert list(tmp_path.rglob("memories.jsonl")) == []
     assert legacy.read_text() == "- Local only, keep untouched\n"
 
-    # Everything landed remotely: two base rows, plus causal event rows with
-    # empty values for the reinforcement and retention field changes.
+    # Everything landed remotely: two base rows, plus causal event rows. Event
+    # rows carry an empty value on purpose; the change lives in the metadata.
     base_rows = {key: row for key, row in proxy.rows.items() if "/evt/" not in key}
     assert {row["value"] for row in base_rows.values()} == {
         "Project rule", "Prefers concise replies"
     }
-    assert all(row["metadata"]["record"]["reinforcements"] == [] for row in base_rows.values())
-    event_rows = [row for key, row in proxy.rows.items() if "/evt/" in key]
-    assert event_rows and all(row["value"] == "" for row in event_rows)
-    records = [row["metadata"]["record"] for row in proxy.rows.values()]
-    assert any("retention_score" in record for record in records)
+    # Base rows are never rewritten; the consolidated state comes from events.
+    events = [row["metadata"]["record"] for key, row in proxy.rows.items() if "/evt/" in key]
+    assert any(event.get("day") for event in events)
+    changed_fields = [event.get("fields", {}) for event in events]
+    assert any("reinforcements" in fields for fields in changed_fields)
+    assert any("retention_score" in fields for fields in changed_fields)
+
+    # Weaken's causal event is materialized: the reinforcement list is empty
+    # again, so the strengths view has nothing to report.
+    assert "No reinforcement data yet" in run("memory", "strengths").stdout
 
     listed = run("memory", "list").stdout
     assert "Project rule" in listed
