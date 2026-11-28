@@ -12,7 +12,7 @@ from config import load_config
 
 MODEL_KEY_NAME = "AUTOLEARN_LITELLM_MODEL_KEY"
 MODEL_KEY = "synthetic-model-credential"
-MODEL_ALIAS = "go-jev-1.14"
+MODEL_ALIAS = "synthetic-decision-alias"
 
 
 def reply(status=200, data=None):

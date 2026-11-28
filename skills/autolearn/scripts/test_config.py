@@ -149,7 +149,7 @@ def test_decisions_configuration_and_inference_secret_separation(tmp_path):
     write_config(tmp_path, f"""
 decisions:
   enabled: true
-  model: go-jev-1.14
+  model: synthetic-decision-alias
   base_url: 'http://127.0.0.1:4000/'
   key_ref: env:{key_name}
   timeout_seconds: 4

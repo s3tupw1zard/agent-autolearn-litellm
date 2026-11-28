@@ -31,7 +31,7 @@ MODEL_KEY_NAME = "AUTOLEARN_LITELLM_MODEL_KEY"
 MODEL_KEY = "synthetic-model-credential"
 INFERENCE_KEY_NAME = "AUTOLEARN_INFERENCE_KEY"
 INFERENCE_KEY = "synthetic-inference-credential"
-MODEL_ALIAS = "go-jev-1.14"
+MODEL_ALIAS = "synthetic-decision-alias"
 INPUT_TEXT = "Synthetic learning signal that must never appear in logs."
 
 
