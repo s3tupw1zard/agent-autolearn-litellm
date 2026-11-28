@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -193,7 +195,23 @@ def test_concurrency_is_bounded(tmp_path) -> None:
         archives[submission_id] = valid_archive(
             name=name, body=f"# Skill {index}\n\nUnique {index}.\n"
         )
-    with FakeHub(delay=0.03) as hub:
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def counting_review(data: bytes, *, expected_name: str | None = None):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.02)
+            return review_archive(data, expected_name=expected_name)
+        finally:
+            with lock:
+                active -= 1
+
+    with FakeHub() as hub:
         hub.submissions = {item["id"]: item for item in submissions}
         hub.archives = archives
         settings = make_settings(
@@ -206,9 +224,10 @@ def test_concurrency_is_bounded(tmp_path) -> None:
             settings,
             load_allowlist(settings.allowlist_path),
             StateStore(settings.state_path),
+            review_func=counting_review,
         ).run()
     assert all(item.action == "approved" for item in report.decisions)
-    assert hub.peak_inflight <= 2
+    assert peak <= 2
 
 
 def test_dry_run_makes_no_mutation_or_state(tmp_path) -> None:
