@@ -247,6 +247,38 @@ def test_unconfirmed_approve_response_is_an_error(tmp_path) -> None:
     assert not (tmp_path / "state.json").exists()
 
 
+def test_missing_skill_in_approve_response_is_verified_with_submitter(tmp_path) -> None:
+    with FakeHub() as hub:
+        hub.submissions = {"sub-1": submission("sub-1")}
+        hub.archives = {"sub-1": valid_archive()}
+        accepted = submission("sub-1")
+        accepted["status"] = "approved"
+        accepted["revision"] = 1
+        hub.approve_response = {"action": "approved", "submission": accepted}
+        hub.skills["example-skill"] = managed_skill()
+        report = _approver(hub, tmp_path).run()
+        assert report.decisions[0].action == "approved"
+        assert all(
+            call.role == "submitter"
+            for call in hub.calls
+            if call.method == "GET" and call.path.startswith("/skill-hub/")
+        )
+
+
+def test_unverifiable_approved_skill_is_an_error(tmp_path) -> None:
+    with FakeHub() as hub:
+        hub.submissions = {"sub-1": submission("sub-1")}
+        hub.archives = {"sub-1": valid_archive()}
+        accepted = submission("sub-1")
+        accepted["status"] = "approved"
+        accepted["revision"] = 1
+        hub.approve_response = {"action": "approved", "submission": accepted}
+        report = _approver(hub, tmp_path).run()
+    assert report.decisions[0].action == "error"
+    assert report.decisions[0].reasons == ("unverified_approval",)
+    assert not (tmp_path / "state.json").exists()
+
+
 def test_logs_contain_no_content_or_credentials(tmp_path) -> None:
     secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"
     records: list[str] = []
