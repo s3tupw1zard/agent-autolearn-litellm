@@ -492,9 +492,20 @@ export function suppressLocalMemory(system) {
   }
 }
 
-export function createRecallHook({ backend, project, fetchContext = recallContext }) {
-  const sections = new Map()
+export function createRecallHook({ backend, project, fetchContext = recallContext, sections: initialSections = null, persist = null }) {
+  // The section map may be restored from a checkpoint after a service
+  // restart (A13): a replayed compaction event with an equal sequence is then
+  // ignored instead of resetting `started` and injecting a second copy.
+  const sections = initialSections instanceof Map ? initialSections : new Map()
   const unavailable = "Autolearn: LiteLLM memory recall unavailable for this context section."
+  function saveSections() {
+    if (!persist) return
+    try {
+      const out = {}
+      for (const [sid, state] of sections) out[sid] = typeof state?.sequence === "number" ? state.sequence : 0
+      persist(out)
+    } catch {}
+  }
   function remember(session, state) {
     sections.delete(session)
     sections.set(session, state)
@@ -505,8 +516,12 @@ export function createRecallHook({ backend, project, fetchContext = recallContex
       const previous = sections.get(sessionID)
       if (typeof sequence === "number" && previous?.sequence >= sequence) return
       remember(sessionID, { sequence, started: false })
+      saveSections()
     },
-    forgetSession(sessionID) { sections.delete(sessionID) },
+    forgetSession(sessionID) {
+      sections.delete(sessionID)
+      saveSections()
+    },
     async context(event) {
       suppressLocalMemory(event.system)
       const session = event.sessionID
