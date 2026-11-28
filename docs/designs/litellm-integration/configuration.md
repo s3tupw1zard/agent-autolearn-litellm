@@ -57,6 +57,16 @@ the consumers of the flat file.
 | `budgets.min_interval_ms` | `180000` | Integer, `0`–`86400000` |
 | `budgets.max_reviews_per_day` | `60` | Integer, `0`–`10000` |
 | `budgets.max_skill_changes_per_review` | `1` | Integer, `0`–`1`, matching the current reviewer limit |
+| `decisions.enabled` | `false` | Boolean; opt-in advisory Decisions/System One client |
+| `decisions.model` | unset | Proxy model alias, 1–200 printable ASCII characters; no alias is hardcoded |
+| `decisions.base_url` | unset (inherits `litellm.base_url`) | HTTPS or loopback HTTP origin, same validation as `litellm.base_url` |
+| `decisions.key_ref` | unset (inherits `litellm.model_key_ref`) | Inference-role `env:` reference; accepts the model-key prefix or `AUTOLEARN_INFERENCE_KEY...`; storage/admin/master/ref references are rejected |
+| `decisions.timeout_seconds` | `10` | Number, `0.1`–`120` |
+| `decisions.max_questions` | `4` | Integer, `1`–`128` |
+| `decisions.context_budget_tokens` | `4000` | Integer, `1`–`65536`; conservative compact-JSON UTF-8 byte ceiling |
+| `decisions.question_budget_tokens` | `1000` | Integer, `1`–`32768`; must not exceed the context budget |
+| `decisions.max_calls_per_run` | `1` | Integer, `0`–`100` |
+| `decisions.max_calls_per_day` | `20` | Integer, `0`–`10000`; persisted locally |
 
 For example:
 
@@ -72,6 +82,10 @@ identity:
   projects: {my-project: default}
 budgets:
   context_budget_chars: 3000
+decisions:
+  enabled: false
+  model: example-alias
+  key_ref: env:AUTOLEARN_INFERENCE_KEY
 ```
 
 Inject two distinct, least-privilege virtual keys through the environment used
@@ -85,6 +99,12 @@ variable and returns a redacted credential wrapper or `None` if unset or
 unusable. It does not read unrelated/master/provider variables. Resolve only
 the required role at the point of use and keep the credential out of reviewer
 subprocess environments, tracebacks, logs and serialized config.
+
+The opt-in `decisions` section uses only the inference role. It defaults to
+`litellm.base_url` and `litellm.model_key_ref`, or accepts its own origin and
+inference-key reference; it never accepts the storage key. See
+[A12 optional decisions](decisions.md) for the route contract, budgets, advisory
+integration and fallback behavior.
 
 Skill approval belongs to the isolated A09 auto-approver, with its own admin
 key. The agent configuration has no approval setting and receives no admin
