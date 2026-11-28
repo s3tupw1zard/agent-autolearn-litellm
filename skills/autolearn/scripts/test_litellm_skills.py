@@ -1,5 +1,6 @@
 import json
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -712,7 +713,26 @@ def run_cli(home, port, *args):
 def test_cli_remote_create_reports_review_and_writes_no_local_skill(hub, tmp_path):
     proxy, _config, _client, _backend = hub
     proxy.pending = True
-    result = run_cli(tmp_path, proxy.server_port, "skill", "create", "Remote Skill", "Description")
+    evidence = "run the project test suite before committing changes"
+    persona = tmp_path / "personas" / "default"
+    persona.mkdir(parents=True)
+    conn = sqlite3.connect(persona / "search.db")
+    conn.execute(
+        "CREATE TABLE session_text_content("
+        "rowid INTEGER PRIMARY KEY, session_id TEXT NOT NULL, message_id TEXT NOT NULL, "
+        "role TEXT NOT NULL, text TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', "
+        "timestamp INTEGER NOT NULL);"
+    )
+    for i in range(3):
+        conn.execute(
+            "INSERT INTO session_text_content(rowid, session_id, message_id, role, text, project, timestamp) "
+            "VALUES (?,?,?,?,?,?,?)",
+            [i, f"s{i}", f"s{i}-m0", "user", evidence, "", i],
+        )
+    conn.commit()
+    conn.close()
+    result = run_cli(tmp_path, proxy.server_port, "skill", "create", "Remote Skill",
+                     "Description", "--recurrence-evidence", evidence)
     assert result.returncode == 0, result.stderr
     assert "Submitted skill for review: remote-skill" in result.stdout
     skill_dir = tmp_path / "personas" / "default" / "skills" / "remote-skill"
