@@ -109,6 +109,7 @@ class FakeHub:
         self.conflict_on_reject = False
         self.approve_response: dict[str, Any] | None = None
         self.reject_response: dict[str, Any] | None = None
+        self.delete_skill_on_approve = False
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -283,6 +284,8 @@ class FakeHub:
                         self._reply(handler, 409, {"error": {"message": "stale revision"}})
                         return
                     if self.approve_response is not None:
+                        if self.delete_skill_on_approve:
+                            self.skills.pop(submission["skill_name"], None)
                         self._reply(handler, 200, self.approve_response)
                         return
                     submission["status"] = "approved"
