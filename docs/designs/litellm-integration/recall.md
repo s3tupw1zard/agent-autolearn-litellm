@@ -92,6 +92,6 @@ backend selection change.
 The installer and plugin stop adding the managed local file to plain
 `opencode.json` with LiteLLM selected. Remove any equivalent custom instruction
 references in JSONC, project configs or globs before cutover. V1 and pi retain
-local behavior and do not inject LiteLLM recall. A06 must use matching persona
-and project labels during import, keep the SQLite cache out of migration and
-sync, and gate legacy sync so it cannot reintroduce the old memory artifacts.
+local behavior and do not inject LiteLLM recall. The [A06 cutover](migration.md)
+uses matching persona and project labels, leaves the local recall cache out of
+migration and sync, and blocks legacy sync in LiteLLM mode.

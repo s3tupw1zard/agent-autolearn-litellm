@@ -106,6 +106,6 @@ a row can still read it directly, regardless of the prefix.
 
 **A05:** see [scoped recall and context composition](recall.md) for ranking,
 budgeting, snapshots and project-safe rendering.
-**A06:** define import, conflict reconciliation, queue/cache, legacy sync
-cutover, and recovery. Establish the scope and coordinate writers before
-enabling a deployment. Tests for A04 exercise a loopback HTTP proxy only.
+**A06:** see [migration and offline operations](migration.md) for explicit
+import/export, conflict handling, queue replay and legacy sync cutover.
+Tests for A04 and A06 exercise a loopback HTTP proxy only.
