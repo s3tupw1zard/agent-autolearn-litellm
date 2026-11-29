@@ -36,7 +36,7 @@ reviewers read one diff at a time.
 |3|`litellm/03-skills-hub`|`99cb495`|3|PR 1|329 passed, 6 Bun errors|no|
 |4|`litellm/04-approver-skill-sync`|`6050ca0`|16|PR 3 (and PR 1)|375 passed, 84 approver|no|
 |5|`litellm/05-decisions`|`9b6a02a`|6|PR 1, PR 2|420 passed, 84 approver|no|
-|6|`litellm/06-v2-efficiency-tests-docs`|`5fc33d3` + A16 docs|14 + 3|PR 2, PR 3/4, PR 5|446 passed, 3 skipped, 84 approver, 60/5/23 Node|no|
+|6|`litellm/06-v2-efficiency-tests-docs`|`5fc33d3` + 5 A16 docs commits|14 + 5|PR 2, PR 3/4, PR 5|446 passed, 3 skipped, 84 approver, 60/5/23 Node|no|
 
 "Standalone PR" answers whether the branch can be merged into `main` on its
 own without its stack. Only PR 1 can. The others are reviewable independently
@@ -303,6 +303,8 @@ branch.
 |4|375 passed, 6 errors, 62 subtests|84 passed|curator 40, recall 4|
 |5|420 passed, 6 errors, 62 subtests|84 passed|curator 40, recall 4|
 |6|446 passed, 3 skipped, 6 errors, 62 subtests|84 passed|curator 60, recall 5, lifecycle 23|
+
+Branch 6 was gated at `5fc33d3`; the five A16 documentation commits that follow it are text-only and do not change any test input.
 
 The six errors are the legacy encrypted-sync E2E tests that need Bun and are
 pre-existing on `main`; they are present on every branch and are not caused by
