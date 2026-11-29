@@ -161,6 +161,8 @@ class Proxy(ThreadingHTTPServer):
         self.pending = False
         self.conflict = False
         self.bad_etag = False
+        self.no_etag = False
+        self.version_pages = None
         self.last_upload = None
 
     @staticmethod
@@ -330,12 +332,14 @@ class Proxy(ThreadingHTTPServer):
                 etag = '"' + arch_digest(skill["archive"]) + '"'
                 if self.bad_etag:
                     etag = '"sha256:wrong"'
-                return 200, skill["archive"], "application/zip", {"ETag": etag}
+                return 200, skill["archive"], "application/zip", {} if self.no_etag else {"ETag": etag}
             if parts[1] == "downloads":
                 return 200, {"downloads": []}, "application/json", {}
             if parts[1] == "versions":
                 if len(parts) == 2:
                     offset, limit = int(one("offset", 0)), int(one("limit", 20))
+                    if self.version_pages is not None:
+                        return 200, self.version_pages(offset), "application/json", {}
                     versions = skill["versions"]
                     page = versions[offset : offset + limit]
                     return (
@@ -356,7 +360,7 @@ class Proxy(ThreadingHTTPServer):
                     etag = '"' + arch_digest(version["archive"]) + '"'
                     if self.bad_etag:
                         etag = '"sha256:wrong"'
-                    return 200, version["archive"], "application/zip", {"ETag": etag}
+                    return 200, version["archive"], "application/zip", {} if self.no_etag else {"ETag": etag}
         if method == "GET" and path.startswith("/skill-hub/submissions/"):
             parts = path[len("/skill-hub/submissions/") :].split("/")
             submission = self.submissions.get(parts[0])
@@ -377,6 +381,8 @@ class Proxy(ThreadingHTTPServer):
             revision = int(fields.get("expected_revision", -1))
             if revision != submission["revision"]:
                 return 409, {}, "application/json", {}
+            if len(parts) == 1:
+                return 200, submission, "application/json", {}
             if parts[1] == "withdraw":
                 submission["status"] = "withdrawn"
                 submission["revision"] += 1
@@ -395,8 +401,6 @@ class Proxy(ThreadingHTTPServer):
                     {},
                 )
             if parts[1] == "upload":
-                return 200, submission, "application/json", {}
-            if len(parts) == 1:
                 return 200, submission, "application/json", {}
         return 404, {}, "application/json", {}
 
@@ -558,6 +562,74 @@ def test_versions_paginate_and_archives_match_their_etag(hub):
     with pytest.raises(SkillProtocolError, match="ETag"):
         value.version_archive("sample-skill", "version-1")
 
+
+def test_version_pagination_guards_repeats_empty_pages_and_bad_shapes(hub):
+    proxy, _config, client, _backend = hub
+    value = client()
+    cases = (
+        (lambda offset: {"versions": [{"id": "version-0"}], "next_offset": 0}, "did not advance"),
+        (
+            lambda offset: {"versions": [{"id": "version-0"}], "next_offset": offset + 1},
+            "repeated an id",
+        ),
+        (lambda offset: {"versions": [], "next_offset": 1}, "advanced on an empty page"),
+        (lambda offset: {"versions": None, "next_offset": None}, "missing 'versions'"),
+    )
+    for pages, message in cases:
+        proxy.version_pages = pages
+        with pytest.raises(SkillProtocolError, match=message):
+            value.versions("sample-skill", page_size=1)
+
+def test_downloads_and_invalid_utf8_content_are_typed(hub):
+    proxy, _config, client, _backend = hub
+    value = client()
+    assert value.downloads("sample-skill") == {"downloads": []}
+    proxy.skills["sample-skill"]["content"] = b"\xff\xfe\x00binary"
+    with pytest.raises(SkillProtocolError, match="UTF-8"):
+        value.content("sample-skill")
+
+def test_archive_without_a_digest_etag_fails_closed(hub):
+    proxy, _config, client, _backend = hub
+    value = client()
+    proxy.no_etag = True
+    with pytest.raises(SkillProtocolError, match="missing its digest ETag"):
+        value.download_archive("sample-skill")
+    with pytest.raises(SkillProtocolError, match="missing its digest ETag"):
+        value.version_archive("sample-skill", "version-1")
+
+def test_submission_edits_and_archive_replacement_bind_the_revision(hub):
+    proxy, _config, client, _backend = hub
+    value = client()
+    edited = value.edit_submission("sub-1", expected_revision=0, version="1.1.0", description="Edited")
+    assert edited["revision"] == 0
+    call = next(call for call in proxy.calls
+                if call[0] == "PUT" and call[1] == "/skill-hub/submissions/sub-1")
+    assert json.loads(call[4]) == {"expected_revision": 0, "version": "1.1.0", "description": "Edited"}
+    with pytest.raises(SkillsConflictError):
+        value.edit_submission("sub-1", expected_revision=7, description="stale")
+
+    archive = build_skill_archive(SKILL_TEXT)
+    replaced = value.replace_submission_archive("sub-1", archive, expected_revision=0, version="1.2.0")
+    assert replaced["id"] == "sub-1"
+    upload = next(call for call in proxy.calls if call[0] == "PUT" and call[1].endswith("/upload"))
+    fields, files = _multipart(upload[3]["Content-Type"], upload[4])
+    assert fields == {"expected_revision": "0", "version": "1.2.0"}
+    assert files["file"] == archive
+    with pytest.raises(SkillsConflictError):
+        value.replace_submission_archive("sub-1", archive, expected_revision=9)
+
+def test_multipart_fields_reject_header_injection_before_sending(hub):
+    proxy, _config, client, _backend = hub
+    value = client()
+    archive = build_skill_archive(SKILL_TEXT)
+    for version in ("1.0.0\r\nX-Injected: yes", "1.0.0\nX-Injected: yes"):
+        with pytest.raises(ValueError, match="single-line"):
+            value.upload_skill(archive, version=version)
+    with pytest.raises(ValueError, match="single-line"):
+        value.replace_skill(
+            "sample-skill", archive, expected_updated_at="2026-01-01T00:00:00+00:00\r\nX-Injected: yes"
+        )
+    assert proxy.calls == []
 
 def test_download_with_a_digest_filter_and_archive_validation(hub):
     proxy, _config, client, _backend = hub

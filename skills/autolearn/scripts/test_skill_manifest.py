@@ -122,6 +122,8 @@ def test_extract_accepts_supporting_files_but_managed_installs_do_not():
         ([("../SKILL.md", b"data")], "dot segments"),
         ([("/absolute/SKILL.md", b"data")], "relative POSIX"),
         ([("nested\\SKILL.md", b"data")], "relative POSIX"),
+        ([("C:/SKILL.md", b"data")], "relative POSIX"),
+        ([("skills//SKILL.md", b"data")], "relative POSIX"),
         ([("SKILL.md", b"one"), ("skill.md", b"two")], "duplicate"),
         ([("SKILL.md", b"a" * (1024 * 1024 + 1))], "at most 1 MiB"),
     ],
@@ -130,6 +132,28 @@ def test_extract_rejects_unsafe_or_oversized_archives(entries, message):
     with pytest.raises(SkillFormatError, match=message):
         extract_skill_archive(zip_bytes(entries))
 
+
+@pytest.mark.parametrize(
+    ("entries", "message"),
+    [
+        ([], "between 1 and 1000"),
+        ([("nested/SKILL.md", b"data")], "SKILL.md at the archive root"),
+        ([("empty/", b"")], "SKILL.md at the archive root"),
+    ],
+)
+def test_extract_requires_a_root_manifest(entries, message):
+    with pytest.raises(SkillFormatError, match=message):
+        extract_skill_archive(zip_bytes(entries))
+
+def test_extract_rejects_a_declared_unpacked_size_above_fifty_mebibytes():
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        archive.writestr("SKILL.md", b"\0" * (26 * 1024 * 1024))
+        archive.writestr("extra.bin", b"\0" * (25 * 1024 * 1024))
+    packed = buffer.getvalue()
+    assert len(packed) < 10 * 1024 * 1024
+    with pytest.raises(SkillFormatError, match="unpacked size"):
+        extract_skill_archive(packed)
 
 def test_extract_rejects_symlinks_encryption_and_too_many_entries():
     buffer = io.BytesIO()

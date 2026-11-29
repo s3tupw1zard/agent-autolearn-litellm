@@ -261,6 +261,38 @@ class TransportTests(unittest.TestCase):
         self.assertIsNone(caught.exception.__context__)
         self.assertNotIn(KEY, str(caught.exception))
 
+    def test_https_uses_the_platform_trust_store_without_pinning_or_keylog(self):
+        contexts, alpn = [], []
+        real_new = ssl.SSLContext.__new__
+
+        def spy_new(cls, protocol=None):
+            context = real_new(cls, protocol)
+            contexts.append((protocol, context))
+            return context
+
+        with patch.dict("os.environ", {"SSLKEYLOGFILE": f"{self.origin}/keys.log"}), patch.object(
+            ssl.SSLContext, "__new__", spy_new
+        ), patch.object(
+            ssl.SSLContext, "set_alpn_protocols", lambda context, protocols: alpn.append(list(protocols))
+        ), patch("http.client.HTTPSConnection.connect", side_effect=ssl.SSLError(KEY)):
+            client = self.make_client(self.update_config(base_url=self.origin.replace("http:", "https:")))
+            with self.assertRaises(LiteLLMError) as caught:
+                client.request_json("GET", "/test")
+        self.assertEqual(caught.exception.kind, ErrorKind.TLS)
+        self.assertEqual(self.server.connections, 0)
+        protocol, context = contexts[-1]
+        self.assertEqual(protocol, ssl.PROTOCOL_TLS_CLIENT)
+        self.assertEqual(alpn, [["http/1.1"]])
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        # No legacy protocol fallback, no keylog sink, no pinned or injected CA set.
+        self.assertGreaterEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertIsNone(context.keylog_filename)
+        self.assertEqual(
+            {cert["subject"] for cert in context.get_ca_certs()},
+            {cert["subject"] for cert in ssl.create_default_context().get_ca_certs()},
+        )
+
     def test_connect_phase_uses_connect_timeout_and_is_bounded(self):
         seen = []
 

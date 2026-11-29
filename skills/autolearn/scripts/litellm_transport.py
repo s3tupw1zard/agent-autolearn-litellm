@@ -41,6 +41,7 @@ class ErrorKind(StrEnum):
     HTTP = "http"
     REDIRECT = "redirect"
     TIMEOUT = "timeout"
+    DEADLINE = "deadline"
     CONNECTION = "connection"
     TLS = "tls"
     PROTOCOL = "protocol"
@@ -54,6 +55,7 @@ _ERROR_MESSAGES = {
     ErrorKind.HTTP: "HTTP error",
     ErrorKind.REDIRECT: "redirect is not allowed",
     ErrorKind.TIMEOUT: "request timed out",
+    ErrorKind.DEADLINE: "request deadline exceeded",
     ErrorKind.CONNECTION: "connection unavailable",
     ErrorKind.TLS: "TLS failure",
     ErrorKind.PROTOCOL: "invalid HTTP response or pagination data",
@@ -195,6 +197,7 @@ class LiteLLMTransport:
         json_limit: int = 4 * 1024 * 1024,
         stream_limit: int = 16 * 1024 * 1024,
         sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
         environ: Mapping[str, str] | None = None,
     ):
         if key_role not in ("storage", "model"):
@@ -216,6 +219,7 @@ class LiteLLMTransport:
         self._environ = os.environ if environ is None else environ
         self._connect_timeout = settings.connect_timeout_seconds
         self._read_timeout = settings.read_timeout_seconds
+        self._deadline = settings.deadline_seconds
         self._max_retries = settings.max_retries
         self._backoff_initial = settings.backoff_initial_seconds
         self._backoff_max = settings.backoff_max_seconds
@@ -223,6 +227,7 @@ class LiteLLMTransport:
         self._stream_limit = stream_limit
         self._sleep = sleep
         self._clock = clock
+        self._monotonic = monotonic
         self._lock = RLock()
         self._active = False
         self._connection: http.client.HTTPConnection | None = None
@@ -325,7 +330,11 @@ class LiteLLMTransport:
             raise LiteLLMError(ErrorKind.INVALID_JSON, status=status)
         return result
 
-    def _connect(self) -> http.client.HTTPConnection:
+    def _connect(self, deadline: float) -> http.client.HTTPConnection:
+        remaining = deadline - self._monotonic()
+        if remaining <= 0:
+            raise LiteLLMError(ErrorKind.DEADLINE, phase="connect")
+        connect_timeout = min(self._connect_timeout, remaining)
         if self._connection is None:
             # Keep IPv6 brackets so http.client can distinguish an address
             # without an explicit port from a host:port pair.
@@ -336,18 +345,27 @@ class LiteLLMTransport:
                 context.load_default_certs()
                 context.set_alpn_protocols(["http/1.1"])
                 connection = http.client.HTTPSConnection(
-                    authority, timeout=self._connect_timeout, context=context,
+                    authority, timeout=connect_timeout, context=context,
                 )
             else:
-                connection = http.client.HTTPConnection(authority, timeout=self._connect_timeout)
+                connection = http.client.HTTPConnection(authority, timeout=connect_timeout)
             connection.set_debuglevel(0)
             connection.auto_open = False
             connection.response_class = _Response
             self._connection = connection
         if self._connection.sock is None:
+            self._connection.timeout = connect_timeout
             self._connection.connect()
-        self._connection.sock.settimeout(self._read_timeout)
+        self._connection.sock.settimeout(min(self._read_timeout, max(remaining, 0.001)))
         return self._connection
+
+    def _check_deadline(self, deadline: float, phase: str) -> float:
+        remaining = deadline - self._monotonic()
+        if remaining <= 0:
+            raise LiteLLMError(ErrorKind.DEADLINE, phase=phase)
+        if self._connection is not None and self._connection.sock is not None:
+            self._connection.sock.settimeout(min(self._read_timeout, max(remaining, 0.001)))
+        return remaining
 
     def _disconnect(self) -> None:
         if self._connection is not None:
@@ -367,6 +385,9 @@ class LiteLLMTransport:
         target, log_path = _target(path, query, versioned)
         can_retry = method in _RETRY_METHODS if idempotent is None else idempotent
         limit = self._stream_limit if streaming else self._json_limit
+        # One deadline per logical request, including every retry: a proxy that
+        # trickles bytes cannot keep a call alive by resetting socket timeouts.
+        deadline = self._monotonic() + self._deadline
 
         for attempt in range(1 + self._max_retries):
             with self._exclusive():
@@ -383,10 +404,12 @@ class LiteLLMTransport:
                 result = None
                 phase = "connect"
                 try:
-                    connection = self._connect()
+                    connection = self._connect(deadline)
+                    self._check_deadline(deadline, "write")
                     phase = "write"
                     connection.request(method, target, body, {**headers, "Authorization": f"Bearer {secret.reveal()}"})
                     phase = "read"
+                    self._check_deadline(deadline, "read")
                     response = connection.getresponse()
                     status = response.status
                     if meta is not None:
@@ -396,24 +419,26 @@ class LiteLLMTransport:
                         failure = LiteLLMError(ErrorKind.REDIRECT, status=status)
                     elif 400 <= status < 600:
                         failure, completed = self._http_error(
-                            response, method, secret, can_retry, min(limit, self._json_limit),
+                            response, method, secret, can_retry, min(limit, self._json_limit), deadline,
                         )
                     elif not 200 <= status < 300:
                         failure = LiteLLMError(ErrorKind.PROTOCOL, status=status)
                     else:
                         secret = None
                         if streaming:
-                            for chunk in self._body(response, method, limit):
+                            for chunk in self._body(response, method, limit, deadline):
                                 delivered = True
                                 yield status, chunk
                         else:
-                            result = status, b"".join(self._body(response, method, limit))
+                            result = status, b"".join(self._body(response, method, limit, deadline))
                         completed = True
                 except LiteLLMError as error:
                     # Keep public errors independent of wire/parser exceptions and their frames.
                     failure = LiteLLMError(error.kind, status=status, phase=phase)
                 except (OSError, http.client.HTTPException) as error:
                     kind = self._wire_error(error)
+                    if kind is ErrorKind.TIMEOUT and self._monotonic() >= deadline:
+                        kind = ErrorKind.DEADLINE
                     failure = LiteLLMError(
                         kind, status=status, phase=phase,
                         retryable=can_retry and not delivered and kind in (ErrorKind.TIMEOUT, ErrorKind.CONNECTION),
@@ -431,9 +456,13 @@ class LiteLLMTransport:
                     yield result
                 return
             wait = failure.retry_after or 0.0
+            if failure.kind is ErrorKind.DEADLINE:
+                raise failure
             if not failure.retryable or attempt >= self._max_retries or wait > self._backoff_max:
                 raise failure
             backoff = min(self._backoff_max, self._backoff_initial * (2 ** attempt))
+            if self._monotonic() + max(wait, backoff) >= deadline:
+                raise LiteLLMError(ErrorKind.DEADLINE, status=failure.status, phase=failure.phase)
             self._sleep(max(wait, backoff))
 
     @staticmethod
@@ -450,14 +479,14 @@ class LiteLLMTransport:
 
     def _http_error(
         self, response: http.client.HTTPResponse, method: str, secret: ResolvedSecret, can_retry: bool,
-        limit: int,
+        limit: int, deadline: float | None = None,
     ) -> tuple[LiteLLMError, bool]:
         status = response.status
         wait = _retry_after(response.getheader("Retry-After"), self._clock) if status in _RETRY_STATUSES else None
         completed = False
         error_type = error_code = None
         try:
-            data = b"".join(self._body(response, method, limit))
+            data = b"".join(self._body(response, method, limit, deadline))
         except (LiteLLMError, OSError, http.client.HTTPException):
             # An unreadable error envelope must not mask the HTTP status.
             pass
@@ -469,8 +498,10 @@ class LiteLLMTransport:
             error_type=error_type, error_code=error_code, retry_after=wait,
         ), completed
 
-    @staticmethod
-    def _body(response: http.client.HTTPResponse, method: str, limit: int) -> Iterator[bytes]:
+    def _body(
+        self, response: http.client.HTTPResponse, method: str, limit: int,
+        deadline: float | None = None,
+    ) -> Iterator[bytes]:
         lengths = [value.strip(" \t") for value in response.headers.get_all("Content-Length", [])]
         transfer = [value.lower() for value in response.headers.get_all("Transfer-Encoding", [])]
         encoding = [value.strip(" \t").lower() for value in response.headers.get_all("Content-Encoding", [])]
@@ -484,7 +515,12 @@ class LiteLLMTransport:
         if lengths and (response.length is None or response.length > limit):
             raise LiteLLMError(ErrorKind.RESPONSE_TOO_LARGE)
         remaining = limit
-        while chunk := response.read1(min(_CHUNK_SIZE, remaining + 1)):
+        while True:
+            if deadline is not None:
+                self._check_deadline(deadline, "read")
+            chunk = response.read1(min(_CHUNK_SIZE, remaining + 1))
+            if not chunk:
+                break
             if response.status == 205:
                 raise LiteLLMError(ErrorKind.PROTOCOL)
             remaining -= len(chunk)

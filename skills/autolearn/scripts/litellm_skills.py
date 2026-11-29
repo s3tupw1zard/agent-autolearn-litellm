@@ -17,6 +17,7 @@ from typing import Any, Mapping
 
 from config import AutolearnConfig, ConfigError
 from litellm_transport import ErrorKind, LiteLLMError, LiteLLMTransport
+from privacy import find_secret
 from skill_manifest import (
     MAX_ARCHIVE_BYTES,
     SkillFormatError,
@@ -503,6 +504,7 @@ class LiteLLMSkillsBackend:
         _require_name(name)
         if name in self.load_usage():
             raise FileExistsError
+        _require_no_secret(content)
         archive = build_skill_archive(content, expected_name=name)
         try:
             self.last_mutation = self._client.upload_skill(archive)
@@ -528,6 +530,7 @@ class LiteLLMSkillsBackend:
         updated_at = current.get("updated_at")
         if not isinstance(updated_at, str) or not updated_at:
             raise SkillProtocolError("the published skill has no updated_at revision")
+        _require_no_secret(content)
         archive = build_skill_archive(content, expected_name=name)
         self.last_mutation = self._client.replace_skill(
             name, archive, expected_updated_at=updated_at
@@ -580,6 +583,12 @@ def _require_name(name: str) -> None:
         validate_skill_name(name)
     except SkillFormatError as error:
         raise ConfigError(str(error)) from None
+
+
+def _require_no_secret(content: str) -> None:
+    """Keep credential-shaped material out of the central skills hub."""
+    if find_secret(content):
+        raise SkillProtocolError("SKILL.md contains a credential-shaped string")
 
 
 def _mapping(value: Any, context: str) -> dict[str, Any]:

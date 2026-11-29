@@ -21,9 +21,12 @@ is reserved for A08. A selected remote backend does not fall back to local stora
 `--persona` and the existing `.default_persona` selection still choose the
 local persona. `AUTOLEARN_HOME`, `AGENTS_SKILLS_DIR`, the legacy flat YAML
 keys, and the existing plugin, wrapper and sync environment contracts retain
-their roles. In particular, the plugin and review wrapper still read the flat
-persona config with their existing precedence and do not parse `litellm.yaml`.
-The typed budget view does not replace their runtime settings.
+their roles. In particular, the review wrapper still reads the flat persona
+config with its existing precedence and does not parse `litellm.yaml`. The
+plugin keeps that flat config in local mode; in LiteLLM mode it reads the
+effective budget view through `memory compose --budgets-json` and uses the
+conservative fallback only when the CLI cannot answer. See
+[A14](efficiency.md).
 
 `litellm.yaml` rejects malformed YAML, duplicate keys, unknown sections/keys,
 and invalid effective values. Errors name the known section or field and
@@ -45,7 +48,8 @@ the consumers of the flat file.
 | `litellm.base_url` | unset | Proxy origin: HTTPS or loopback HTTP; no userinfo, API path, query or fragment |
 | `litellm.storage_key_ref`, `litellm.model_key_ref` | unset (each) | Separate role-specific `env:` references; see below |
 | `litellm.connect_timeout_seconds` | `5` | Number, `0.1`–`60` |
-| `litellm.read_timeout_seconds` | `30` | Number, `0.1`–`120` |
+| `litellm.read_timeout_seconds` | `30` | Number, `0.1`–`120`; socket-level, not a total-duration bound |
+| `litellm.deadline_seconds` | `60` | Number, `1`–`3600`; one monotonic deadline per logical request including retries; expiry raises non-retryable `ErrorKind.DEADLINE` |
 | `litellm.max_retries` | `2` | Integer, `0`–`5`; extra attempts, excluding the first |
 | `litellm.backoff_initial_seconds`, `litellm.backoff_max_seconds` | `0.5`, `5` | Numbers, `0`–`60`, initial ≤ maximum |
 | `litellm.offline` | `fail` | `fail`, `read_cache`; no offline writes or local failover implied |
@@ -53,9 +57,14 @@ the consumers of the flat file.
 | `identity.personas`, `identity.projects` | `{}` (each) | Local persona → remote persona label; logical project slug → local persona name. Keys and values are 1–128 ASCII letters/digits/`.`/`_`/`-`, start with a letter/digit, and are never absolute or relative paths. These are labels, not grants. |
 | `budgets.context_budget_chars` | `3000` | Integer, `1`–`100000` characters |
 | `budgets.context_budget_tokens` | `1500` | Integer, `1`–`16000`; LiteLLM recall uses a conservative UTF-8 byte ceiling without a model tokenizer |
-| `budgets.review_threshold`, `budgets.max_conversation_buffer` | `5`, `50` | Integers, `0`–`10000` |
+| `budgets.review_threshold`, `budgets.max_conversation_buffer` | `5`, `50` local; `10`, `50` LiteLLM | Integers, `0`–`10000` |
 | `budgets.min_interval_ms` | `180000` | Integer, `0`–`86400000` |
-| `budgets.max_reviews_per_day` | `60` | Integer, `0`–`10000` |
+| `budgets.max_reviews_per_day` | `60` local; `20` LiteLLM | Integer, `0`–`10000` |
+| `budgets.max_reviews_per_day_per_project` | `0` (off) local; `10` LiteLLM | Integer, `0`–`10000`; per UTC day from the local ledger, capped by the global budget |
+| `budgets.max_concurrent_reviews` | `0` (off) local; `1` LiteLLM | Integer, `0`–`32`; atomic local slot directories |
+| `budgets.review_timeout_ms` | `1800000` | Integer, `60000`–`86400000`; stale parallel-slot reclaim |
+| `budgets.max_review_tokens` | `6000` | Integer, `1`–`16000`; enforced as a `× 4` UTF-8 byte ceiling on the review prompt |
+| `budgets.max_record_tokens` | `1500` | Integer, `1`–`16000`; central memory record text ceiling as `× 4` UTF-8 bytes; oversized input is rejected |
 | `budgets.max_skill_changes_per_review` | `1` | Integer, `0`–`1`, matching the current reviewer limit |
 | `decisions.enabled` | `false` | Boolean; opt-in advisory Decisions/System One client |
 | `decisions.model` | unset | Proxy model alias, 1–200 printable ASCII characters; no alias is hardcoded |
@@ -148,3 +157,7 @@ used explicitly by a Python caller, but selecting a backend still does not
 instantiate it. Gate activation on proven deployment permissions and the
 separate storage/legacy-sync ownership decision. A04 owns event persistence
 and consolidation; A09 owns the isolated approval service.
+
+The [A14 efficiency document](efficiency.md) lists how these values are
+enforced in the plugins and transport, including the LiteLLM starting values
+and the local review ledger that is deliberately excluded from encrypted sync.

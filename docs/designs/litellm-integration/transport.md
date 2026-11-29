@@ -49,6 +49,15 @@ timeout applies to socket I/O after connection, including sending the request.
 These are socket timeouts. They do not bound platform DNS lookup, lock wait,
 or the total duration of a slowly progressing response.
 
+`litellm.deadline_seconds` (default 60, range 1–3600) adds that missing bound:
+one monotonic deadline per logical request, covering every retry, connection,
+write, header read and each body read. The connect timeout and the socket read
+timeout are clamped to the remaining budget before each phase. Expiry raises
+`ErrorKind.DEADLINE` with the current `phase`; it is never retried. Before a
+retry sleep the transport checks whether `now + max(retry_after, backoff)`
+would exceed the deadline and raises immediately instead of sleeping. A slow
+trickle therefore cannot turn into a retry storm.
+
 ## Errors and retries
 
 `LiteLLMError` exposes `kind`, optional HTTP `status`, `phase` for wire errors
@@ -65,7 +74,8 @@ identifiers, so they are redacted along with queries.
 
 - Only 429, 500, 502, 503, 504, connection failures and socket timeouts are
   retryable. The other structured kinds are `redirect`, `tls`, `protocol`,
-  `truncated`, `invalid_json`, `response_too_large` and `pagination_limit`.
+  `truncated`, `invalid_json`, `response_too_large`, `pagination_limit` and
+  the non-retryable `deadline`.
 - GET, HEAD and OPTIONS are retry-eligible by default. All other JSON methods
   require explicit `idempotent=True`; `idempotent=False` opts out even for
   reads. Raw uploads never retry. A08 should also leave JSON imports unmarked.

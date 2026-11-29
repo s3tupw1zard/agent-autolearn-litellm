@@ -27,7 +27,12 @@ const HOME = mkdtempSync(join(tmpdir(), "al-curator-test-"))
 process.env.AUTOLEARN_HOME = HOME
 process.env.AUTOLEARN_DEBUG = "1"
 
-const { curatorDue, maybeSpawnCurator, ensureStore, runReviewSubprocess, wrapperCommand, OBS_FILE, WRAPPER_SCRIPT } = await import("./autolearn-core.mjs")
+const {
+  curatorDue, maybeSpawnCurator, ensureStore, runReviewSubprocess, wrapperCommand,
+  OBS_FILE, WRAPPER_SCRIPT, REVIEW_LEDGER_FILE, THROTTLE_FILE,
+  throttleCheck, acquireReviewSlot, releaseReviewSlot, truncateReview, sanitizeAudit,
+} = await import("./autolearn-core.mjs")
+const { SUBSCRIBED_EVENT_TYPES } = await import("./autolearn-v2.js")
 
 // win32 cannot exec the POSIX wrapper directly (EFTYPE); route it through
 // Git Bash, mirroring the plugin's own spawn routing (ccfb8c6).
@@ -262,6 +267,67 @@ while (Date.now() < deadline && !fakeLines().slice(reviewBeforeF).some((l) => l.
   await new Promise((res2) => setTimeout(res2, 200))
 }
 ok(fakeLines().slice(reviewBeforeF).some((l) => l.includes(bigMarker)), "40 KB review content flowed to the harness on stdin")
+
+// ---------------------------------------------------------------------------
+console.log("G. A14 budgets, ledger, slots and bounded reviews")
+
+// Byte-bounded review keeps the durable header/footer and the newest turns.
+const longReview = "# Autolearn Review\n\n## Context\n\n- Project: p\n\n## Conversation\n\n" +
+  "OLD-" + "o".repeat(5000) + "\n\nNEWEST-TURN-MARKER\n\n---\n\nTake action now.\n"
+const bounded = truncateReview(longReview, 1200)
+ok(bounded.truncated === true, "oversized review is truncated")
+ok(Buffer.byteLength(bounded.text, "utf8") <= 1200, "truncated review stays within the byte ceiling")
+ok(bounded.text.includes("Take action now."), "truncated review keeps the action footer")
+ok(bounded.text.includes("NEWEST-TURN-MARKER"), "truncated review keeps the newest turn")
+ok(!bounded.text.includes("OLD-"), "truncated review drops the oldest turn")
+
+// Audit sanitizer removes URL/path shapes before they reach observations.
+const audit = sanitizeAudit("see https://example.test/x and /home/alice/private token=supersecretvalue123")
+ok(!audit.includes("example.test") && !audit.includes("/home/alice"), "audit sanitizer removes URL and path")
+ok(!audit.includes("supersecretvalue123"), "audit sanitizer removes secrets")
+
+// Per-location daily cap counts the local ledger, not another project's file.
+rmSync(THROTTLE_FILE, { force: true })
+rmSync(REVIEW_LEDGER_FILE, { force: true })
+const budgetCfg = { min_interval_ms: 0, max_reviews_per_day: 0, max_reviews_per_day_per_project: 1 }
+const first = throttleCheck("## Conversation\n\nA", true, {
+  config: budgetCfg, project: "proj-a", location: "/work/a", messageCount: 2, trigger: "threshold",
+})
+const second = throttleCheck("## Conversation\n\nB", true, {
+  config: budgetCfg, project: "proj-a", location: "/work/a", messageCount: 2, trigger: "threshold",
+})
+const other = throttleCheck("## Conversation\n\nC", true, {
+  config: budgetCfg, project: "proj-b", location: "/work/b", messageCount: 2, trigger: "threshold",
+})
+ok(first === true, "first review for a location is admitted")
+ok(second === false, "same location hits the per-location daily cap")
+ok(other === true, "another location still has its own budget")
+
+const ledger = readFileSync(REVIEW_LEDGER_FILE, "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l))
+ok(ledger.length === 2, "ledger records only admitted reviews")
+ok(ledger[0].location && ledger[0].location.length === 16, "ledger stores a hashed location")
+ok(ledger[0].bytes > 0 && ledger[0].tokens > 0 && ledger[0].day, "ledger stores slice accounting")
+ok(!JSON.stringify(ledger).includes("Conversation"), "ledger contains no conversation text")
+rmSync(REVIEW_LEDGER_FILE, { force: true })
+rmSync(THROTTLE_FILE, { force: true })
+
+// Parallelism: one slot admits one review, release frees it again.
+const slotDir = join(HOME, "slots-test")
+const slotCfg = { max_concurrent_reviews: 1, review_timeout_ms: 60000 }
+const s1 = acquireReviewSlot({ config: slotCfg, slotDir })
+const s2 = acquireReviewSlot({ config: slotCfg, slotDir })
+ok(s1.acquired === true && s1.slot, "first parallel review claims the slot")
+ok(s2.acquired === false, "second parallel review is paused")
+releaseReviewSlot(s1.slot)
+const s3 = acquireReviewSlot({ config: slotCfg, slotDir })
+ok(s3.acquired === true, "released slot admits the next review")
+releaseReviewSlot(s3.slot)
+rmSync(slotDir, { recursive: true, force: true })
+
+// Subscription is narrowed to the event types the lifecycle understands.
+ok(SUBSCRIBED_EVENT_TYPES.includes("session.inbox.enqueued"), "subscription includes user inbox events")
+ok(SUBSCRIBED_EVENT_TYPES.includes("session.idle"), "subscription includes idle events")
+ok(!SUBSCRIBED_EVENT_TYPES.includes("message.part.updated"), "subscription excludes unrelated event types")
 
 // ---------------------------------------------------------------------------
 

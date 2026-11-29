@@ -76,6 +76,7 @@ from litellm_memory import RecordError
 from litellm_transport import LiteLLMError
 from memory_migration import export_registry, import_registry
 from memory_queue import MemoryQueue
+from privacy import chmod_private, sanitize
 from recall import STALE_NOTICE, compose_remote
 from recall_cache import RecallCache
 from registry import REGISTRY_FILE as MEMORY_REGISTRY_FILE
@@ -1084,6 +1085,28 @@ def cmd_memory_compose(args):
     if args.backend_only:
         print(config.memory.backend)
         return
+    if getattr(args, "budgets_json", False):
+        # Read-only machine view for the OpenCode plugin: no paths, no secrets.
+        budgets = config.budgets
+        print(json.dumps({
+            "backend": config.memory.backend,
+            "skills_backend": config.skills.backend,
+            "budgets": {
+                "context_budget_chars": budgets.context_budget_chars,
+                "context_budget_tokens": budgets.context_budget_tokens,
+                "review_threshold": budgets.review_threshold,
+                "max_conversation_buffer": budgets.max_conversation_buffer,
+                "min_interval_ms": budgets.min_interval_ms,
+                "max_reviews_per_day": budgets.max_reviews_per_day,
+                "max_reviews_per_day_per_project": budgets.max_reviews_per_day_per_project,
+                "max_concurrent_reviews": budgets.max_concurrent_reviews,
+                "max_review_tokens": budgets.max_review_tokens,
+                "max_record_tokens": budgets.max_record_tokens,
+                "review_timeout_ms": budgets.review_timeout_ms,
+                "max_skill_changes_per_review": budgets.max_skill_changes_per_review,
+            },
+        }, sort_keys=True))
+        return
     context = sys.stdin.read(8192) if args.context_stdin else args.context or ""
     if config.memory.backend == "litellm":
         require_no_legacy_sync()
@@ -2069,12 +2092,16 @@ def cmd_log_review_complete(args):
         entry["skills_created"] = getattr(args, "skills_created", 0) or 0
         entry["skills_patched"] = getattr(args, "skills_patched", 0) or 0
         topics_raw = getattr(args, "topics", "") or ""
-        entry["topics"] = [t.strip() for t in topics_raw.split(",") if t.strip()]
+        entry["topics"] = [
+            topic for topic in (sanitize(part.strip()) for part in topics_raw.split(","))
+            if topic
+        ][:32]
 
     with open(OBSERVATIONS_FILE, "a") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     trim_jsonl(OBSERVATIONS_FILE, 1000)
+    chmod_private(OBSERVATIONS_FILE)
 
     if entry.get("nothing_recorded"):
         print("Logged: review_complete (nothing recorded)")
@@ -2229,6 +2256,24 @@ SYNC_FILES = [
     "observations.jsonl",
     "config.yaml",
 ]
+
+# Local-only state: review slices, throttles and recall cursors stay on this
+# machine and must never enter the encrypted sync payload.
+LOCAL_ONLY_FILES = (
+    ".v2-lifecycle.json",
+    ".v2-recall.json",
+    ".review_ledger.jsonl",
+    ".review_slot",
+    ".review_slot.lock",
+    ".recall",
+)
+
+
+def sync_files() -> list[str]:
+    overlap = sorted(set(SYNC_FILES) & set(LOCAL_ONLY_FILES))
+    if overlap:
+        raise ConfigError("sync: local-only state must not be synced")
+    return list(SYNC_FILES)
 
 DEFAULT_SERVER_URL = "http://localhost:3001"
 
@@ -2465,7 +2510,7 @@ def cmd_sync_push(args):
     machine = sync_crypto.machine_id()
 
     files_payload = []
-    for rel_path in SYNC_FILES:
+    for rel_path in sync_files():
         record = encrypt_local_file(master_key, persona_id, rel_path)
         if record is not None:
             files_payload.append(record)
@@ -2556,7 +2601,7 @@ def cmd_sync_pull(args):
 
     for rec in files:
         rel_path = rec["key"]
-        if rel_path not in SYNC_FILES:
+        if rel_path not in sync_files():
             continue
         file_key = sync_crypto.derive_file_key(persona_key, rel_path)
         try:
@@ -2664,6 +2709,7 @@ def main():
     mem_context.add_argument("--context-stdin", action="store_true", help=argparse.SUPPRESS)
     mem_compose.add_argument("--session", help="Session identifier for the LiteLLM snapshot")
     mem_compose.add_argument("--backend-only", action="store_true", help=argparse.SUPPRESS)
+    mem_compose.add_argument("--budgets-json", action="store_true", help=argparse.SUPPRESS)
 
     queue = sub.add_parser("queue", help="Inspect or replay local LiteLLM writes", parents=[persona_parent])
     queue_sub = queue.add_subparsers(dest="subcommand")
@@ -2988,7 +3034,7 @@ def main():
         owns_initialization = fn in (
             cmd_memory_import, cmd_memory_export, cmd_memory_status, cmd_sync_push, cmd_sync_pull,
             cmd_queue_status, cmd_queue_flush,
-        ) or (fn is cmd_memory_compose and args.backend_only)
+        ) or (fn is cmd_memory_compose and (args.backend_only or getattr(args, "budgets_json", False)))
         if not remote_memory and not owns_initialization:
             ensure_dirs()
         fn(args)

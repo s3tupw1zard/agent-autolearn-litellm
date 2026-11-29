@@ -6,7 +6,7 @@ import ipaddress
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
@@ -71,6 +71,7 @@ class LiteLLMConfig:
     model_key_ref: SecretRef | None = field(default=None, repr=False)
     connect_timeout_seconds: float = 5
     read_timeout_seconds: float = 30
+    deadline_seconds: float = 60
     max_retries: int = 2
     backoff_initial_seconds: float = 0.5
     backoff_max_seconds: float = 5
@@ -106,6 +107,11 @@ class BudgetConfig:
     max_conversation_buffer: int = 50
     min_interval_ms: int = 180_000
     max_reviews_per_day: int = 60
+    max_reviews_per_day_per_project: int = 0
+    max_concurrent_reviews: int = 0
+    max_review_tokens: int = 6000
+    max_record_tokens: int = 1500
+    review_timeout_ms: int = 1_800_000
     max_skill_changes_per_review: int = 1
 
 
@@ -311,7 +317,9 @@ def _identity_map(value, field_name: str) -> Mapping[str, str]:
     return MappingProxyType(dict(value))
 
 
-def _budgets(raw: dict, legacy: dict, env: Mapping[str, str]) -> BudgetConfig:
+def _budgets(
+    raw: dict, legacy: dict, env: Mapping[str, str], memory_backend: Backend,
+) -> BudgetConfig:
     bounds = {
         "context_budget_chars": (1, 100_000),
         "context_budget_tokens": (1, 16_000),
@@ -319,8 +327,24 @@ def _budgets(raw: dict, legacy: dict, env: Mapping[str, str]) -> BudgetConfig:
         "max_conversation_buffer": (0, 10_000),
         "min_interval_ms": (0, 86_400_000),
         "max_reviews_per_day": (0, 10_000),
+        "max_reviews_per_day_per_project": (0, 10_000),
+        "max_concurrent_reviews": (0, 32),
+        "max_review_tokens": (1, 16_000),
+        "max_record_tokens": (1, 16_000),
+        "review_timeout_ms": (60_000, 86_400_000),
         "max_skill_changes_per_review": (0, 1),
     }
+    # Central-mode defaults are deliberately lower than the local ones: one
+    # review at a time, fewer reviews per day, and a longer message threshold.
+    defaults = BudgetConfig()
+    if memory_backend == "litellm":
+        defaults = replace(
+            defaults,
+            review_threshold=10,
+            max_reviews_per_day=20,
+            max_reviews_per_day_per_project=10,
+            max_concurrent_reviews=1,
+        )
     # Inherit compatible values without interpreting or rejecting a legacy
     # runtime setting that an existing consumer handles differently.
     inherited = {}
@@ -328,7 +352,7 @@ def _budgets(raw: dict, legacy: dict, env: Mapping[str, str]) -> BudgetConfig:
         value = legacy.get(name)
         if type(value) is int and lower <= value <= upper:
             inherited[name] = value
-    values = _section(raw, "budgets", BudgetConfig(), env, legacy=inherited)
+    values = _section(raw, "budgets", defaults, env, legacy=inherited)
     return BudgetConfig(**{
         name: _number(values[name], f"budgets.{name}", lower, upper)
         for name, (lower, upper) in bounds.items()
@@ -419,6 +443,9 @@ def load_config(
             read_timeout_seconds=_number(
                 proxy["read_timeout_seconds"], "litellm.read_timeout_seconds", 0.1, 120, kind=float,
             ),
+            deadline_seconds=_number(
+                proxy["deadline_seconds"], "litellm.deadline_seconds", 1, 3600, kind=float,
+            ),
             max_retries=_number(proxy["max_retries"], "litellm.max_retries", 0, 5),
             backoff_initial_seconds=initial,
             backoff_max_seconds=maximum,
@@ -429,6 +456,6 @@ def load_config(
             personas=_identity_map(identity.get("personas", {}), "identity.personas"),
             projects=_identity_map(identity.get("projects", {}), "identity.projects"),
         ),
-        budgets=_budgets(raw, legacy, env),
+        budgets=_budgets(raw, legacy, env, memory_backend),
         decisions=_decisions(raw, env),
     )

@@ -30,6 +30,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -77,6 +78,19 @@ export const STALE_DAYS_DEFAULT = 30
 export const IDLE_COOLDOWN_MS = 300000
 export const MIN_INTERVAL_DEFAULT_MS = 180000 // 3 min between review starts, global (serializes bursts; dedupe handles same-content)
 export const MAX_REVIEWS_PER_DAY_DEFAULT = 60 // hard ceiling across all projects (~2.5/hr sustained)
+export const REVIEW_TIMEOUT_DEFAULT_MS = 1800000 // 30 min: stale parallel-review slot
+export const REVIEW_LEDGER_FILE = join(AL_HOME, ".review_ledger.jsonl")
+export const REVIEW_SLOT_DIR = join(AL_HOME, ".review_slot")
+// Conservative LiteLLM-mode starting values (A14). They only apply when the
+// remote budgets cannot be read; a readable LiteLLM config always wins.
+export const LITELLM_BUDGET_DEFAULTS = Object.freeze({
+  review_threshold: 10,
+  max_reviews_per_day: 20,
+  max_reviews_per_day_per_project: 10,
+  max_concurrent_reviews: 1,
+  max_review_tokens: 6000,
+  max_record_tokens: 1500,
+})
 export const REVIEW_HEADING = "# Autolearn Review"
 export const DEBUG = process.env.AUTOLEARN_DEBUG === "1"
 export const DBG_FILE = join(AL_HOME, "debug.log")
@@ -245,6 +259,12 @@ const WRAPPER_CONTENT = `#!/bin/sh
 AL="\${AUTOLEARN_HOME:-\$HOME/.autolearn}"
 GATE="\$AL/.review_gate"
 LOCK="\$AL/.last_wrapper_review"
+# Optional parallel-review slot claimed by the plugin (A14). The plugin owns
+# the claim; the wrapper only removes it so a completed review frees capacity.
+SLOT="\${AUTOLEARN_REVIEW_SLOT:-}"
+if [ -n "\$SLOT" ]; then
+  trap 'rmdir "\$SLOT" 2>/dev/null || true' EXIT INT TERM
+fi
 # Default 3 min: serialize bursts machine-wide without starving cadence.
 # (The in-plugin dedupe gate handles the same-conversation case.)
 MIN_INTERVAL_MS=180000
@@ -341,7 +361,7 @@ if ! mkdir "\$GATE" 2>/dev/null; then
   fi
 fi
 printf '%s\\n' "\$NOW" > "\$GATE/ts" 2>/dev/null
-trap 'rm -rf "\$GATE" 2>/dev/null' EXIT
+trap 'rm -rf "\$GATE" 2>/dev/null; if [ -n "\$SLOT" ]; then rmdir "\$SLOT" 2>/dev/null || true; fi' EXIT
 # Record start BEFORE running so a killed review still consumes the interval
 # (fail-safe: a broken binary must not cause an endless retry loop).
 printf '%s:%s\\n' "\$NOW" "\$HASH" > "\$LOCK" 2>/dev/null
@@ -426,6 +446,56 @@ export function truncate(text, maxLen) {
   return text.slice(0, maxLen - 3) + "..."
 }
 
+// URL/path shapes that must not reach the audit log. The Python side owns the
+// canonical sanitizer (privacy.py); this is the local, dependency-free mirror
+// for journal entries that never leave the machine.
+const AUDIT_URL_RE = /\b(?:[a-z][a-z\d+.-]*:\/\/|(?:mailto|data|file|tel):|www\.)[^\s<>"'`]+/gi
+const AUDIT_PATH_RE = /(?<![\w])(?:[a-z]:[\\/]|\\\\|\/|~[\\/]|\.{1,2}[\\/])[^\s<>"'`]+|(?<![\w])[a-z0-9_.-]+[\\/][a-z0-9_.\\/~-]+/gi
+
+export function sanitizeAudit(value) {
+  if (typeof value !== "string") return value
+  return redact(value).replace(AUDIT_URL_RE, "[URL]").replace(AUDIT_PATH_RE, "[PATH]")
+}
+
+/** Truncate to a UTF-8 byte budget without splitting a code point. */
+export function truncateUtf8(text, maxBytes, { fromEnd = false, notice = "" } = {}) {
+  const source = text || ""
+  if (!Number.isFinite(maxBytes)) return source
+  if (maxBytes <= 0) return notice.slice(0, 0)
+  if (Buffer.byteLength(source, "utf8") <= maxBytes) return source
+  const noticeBytes = Buffer.byteLength(notice, "utf8")
+  const budget = Math.max(0, maxBytes - noticeBytes)
+  const raw = Buffer.from(source, "utf8")
+  const slice = fromEnd ? raw.subarray(raw.length - budget) : raw.subarray(0, budget)
+  let cut = slice.toString("utf8")
+  if (cut.includes("\uFFFD")) cut = cut.replace(/^\uFFFD+|\uFFFD+$/g, "")
+  return fromEnd ? notice + cut : cut + notice
+}
+
+export const REVIEW_TRUNCATION_NOTICE = "[older turns omitted to meet the review byte budget]\n\n"
+
+/**
+ * Bound a review prompt by UTF-8 bytes while keeping the durable header and
+ * instructions and the newest conversation turns. Returns { text, truncated }.
+ */
+export function truncateReview(reviewMd, maxBytes) {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return { text: reviewMd, truncated: false }
+  if (Buffer.byteLength(reviewMd, "utf8") <= maxBytes) return { text: reviewMd, truncated: false }
+  const marker = "## Conversation"
+  const idx = reviewMd.indexOf(marker)
+  const header = idx >= 0 ? reviewMd.slice(0, idx + marker.length) + "\n\n" : ""
+  const body = idx >= 0 ? reviewMd.slice(idx + marker.length) : reviewMd
+  const footer = "\n\n---\n\nTake action now.\n"
+  const conversation = body.endsWith(footer) ? body.slice(0, -footer.length) : body
+  const fixedBytes = Buffer.byteLength(header + footer + REVIEW_TRUNCATION_NOTICE, "utf8")
+  if (fixedBytes > maxBytes) {
+    return { text: truncateUtf8(header + footer, maxBytes, { notice: "" }), truncated: true }
+  }
+  const budget = maxBytes - fixedBytes
+  const tail = truncateUtf8(conversation, budget, { fromEnd: true })
+  return { text: header + REVIEW_TRUNCATION_NOTICE + tail.trimStart() + footer, truncated: true }
+}
+
 function composeSubprocess(args, { project, text } = {}) {
   return new Promise(resolve => {
     const child = execFile("uv", ["run", "--no-project", AUTOLEARN_CLI, "memory", "compose", ...args], {
@@ -439,12 +509,37 @@ function composeSubprocess(args, { project, text } = {}) {
   })
 }
 
-export function memoryBackend() {
+export async function memoryBackend() {
   if (process.env.AUTOLEARN_MEMORY_BACKEND === undefined && !existsSync(join(AL_HOME, "litellm.yaml"))) return "local"
   return composeSubprocess(["--backend-only"]).then(({ ok, stdout }) => {
     const backend = stdout.trim()
     return ok && (backend === "local" || backend === "litellm") ? backend : "unknown"
   })
+}
+
+/**
+ * Resolve the effective review budgets.
+ *
+ * Local mode keeps the flat persona config exactly as before. LiteLLM mode
+ * reads the typed budgets from config.py (including its conservative
+ * defaults) through `memory compose --budgets-json`; the plugin never
+ * re-implements the YAML precedence rules. If the CLI cannot answer, the
+ * conservative LiteLLM starting values are used instead of the local ones.
+ */
+export async function loadBudgets() {
+  const local = parseConfig()
+  if (process.env.AUTOLEARN_MEMORY_BACKEND === undefined && !existsSync(join(AL_HOME, "litellm.yaml"))) {
+    return { ...local, backend: "local" }
+  }
+  const { ok, stdout } = await composeSubprocess(["--budgets-json"])
+  try {
+    const data = JSON.parse(stdout)
+    if (ok && data && data.budgets && typeof data.budgets === "object") {
+      return { ...local, ...data.budgets, backend: data.backend, skills_backend: data.skills_backend }
+    }
+  } catch {}
+  dbg("loadBudgets: CLI budgets unavailable, using conservative LiteLLM defaults")
+  return { ...local, ...LITELLM_BUDGET_DEFAULTS, backend: "unknown" }
 }
 
 export async function recallContext({ project, session, text }) {
@@ -492,9 +587,20 @@ export function suppressLocalMemory(system) {
   }
 }
 
-export function createRecallHook({ backend, project, fetchContext = recallContext }) {
-  const sections = new Map()
+export function createRecallHook({ backend, project, fetchContext = recallContext, sections: initialSections = null, persist = null }) {
+  // The section map may be restored from a checkpoint after a service
+  // restart (A13): a replayed compaction event with an equal sequence is then
+  // ignored instead of resetting `started` and injecting a second copy.
+  const sections = initialSections instanceof Map ? initialSections : new Map()
   const unavailable = "Autolearn: LiteLLM memory recall unavailable for this context section."
+  function saveSections() {
+    if (!persist) return
+    try {
+      const out = {}
+      for (const [sid, state] of sections) out[sid] = typeof state?.sequence === "number" ? state.sequence : 0
+      persist(out)
+    } catch {}
+  }
   function remember(session, state) {
     sections.delete(session)
     sections.set(session, state)
@@ -505,8 +611,12 @@ export function createRecallHook({ backend, project, fetchContext = recallContex
       const previous = sections.get(sessionID)
       if (typeof sequence === "number" && previous?.sequence >= sequence) return
       remember(sessionID, { sequence, started: false })
+      saveSections()
     },
-    forgetSession(sessionID) { sections.delete(sessionID) },
+    forgetSession(sessionID) {
+      sections.delete(sessionID)
+      saveSections()
+    },
     async context(event) {
       suppressLocalMemory(event.system)
       const session = event.sessionID
@@ -590,10 +700,14 @@ export const MAX_OBS_LINES = 1000
 
 // @spec KS-OBS-001, KS-OBS-002, KS-OBS-003
 export function logObs(obs) {
+  for (const key of Object.keys(obs)) {
+    if (typeof obs[key] === "string") obs[key] = sanitizeAudit(obs[key])
+  }
   obs.timestamp = new Date().toISOString()
   try {
     // @spec KS-OBS-005
     appendFileSync(OBS_FILE, JSON.stringify(obs) + "\n")
+    try { chmodSync(OBS_FILE, 0o600) } catch {}
     // @spec KS-OBS-004
     trimFile(OBS_FILE, MAX_OBS_LINES)
   } catch {
@@ -696,10 +810,14 @@ export function cleanStaleReviews(config) {
  *      the identical conversation snapshot (e.g. the same idle moment seen
  *      by every instance of the same event stream) never reviews twice.
  *   2. Global spacing (all projects): min_interval_ms between any two
- *      reviews (default 30 min). Prevents the N-project parallel burst.
+ *      reviews (default 3 min). Prevents the N-project parallel burst.
  *   3. Daily cap (all projects): max_reviews_per_day reviews per calendar
- *      day, counted from review file timestamps. Default 24. Hard ceiling
- *      on provider spend even if other gates misbehave.
+ *      day, counted from review file timestamps. Default 60 in local mode,
+ *      20 in LiteLLM mode. Hard ceiling on provider spend even if other
+ *      gates misbehave.
+ *   4. Per-location daily cap (LiteLLM mode): a single project may not use
+ *      more than max_reviews_per_day_per_project reviews per UTC day,
+ *      counted from the local review ledger.
  */
 export const THROTTLE_FILE = join(AL_HOME, ".last_review_lock")
 
@@ -713,7 +831,52 @@ export function contentHash(str) {
   return (h >>> 0).toString(16)
 }
 
-export function throttleCheck(reviewMd, commit = true) {
+// --- Local review ledger -------------------------------------------------
+// One metadata line per spawned review, used for per-location daily caps and
+// slice accounting. It never contains conversation text: only counts, byte
+// totals, a hashed location and a hashed session id. The file is local-only
+// (see LOCAL_ONLY_FILES in autolearn.py) and never enters encrypted sync.
+
+export function reviewLedgerDay(now = Date.now()) {
+  return new Date(now).toISOString().slice(0, 10) // UTC day, documented in efficiency.md
+}
+
+export function locationDigest(location) {
+  if (!location) return null
+  return createHash("sha256").update(String(location)).digest("hex").slice(0, 16)
+}
+
+export function readReviewLedger({ file = REVIEW_LEDGER_FILE } = {}) {
+  try {
+    return readFileSync(file, "utf-8")
+      .split("\n")
+      .filter(Boolean)
+      .map(line => { try { return JSON.parse(line) } catch { return null } })
+      .filter(entry => entry && typeof entry === "object")
+  } catch {
+    return []
+  }
+}
+
+export function appendReviewLedger(entry, { file = REVIEW_LEDGER_FILE, maxLines = 2000 } = {}) {
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    appendFileSync(file, JSON.stringify(entry) + "\n")
+    try { chmodSync(file, 0o600) } catch {}
+    trimFile(file, maxLines)
+  } catch {}
+}
+
+export function reviewLedgerCount({ day = reviewLedgerDay(), locationHash, project, file } = {}) {
+  return readReviewLedger({ file }).filter(entry => {
+    if (!entry || entry.day !== day) return false
+    if (locationHash) return entry.location === locationHash
+    if (project) return entry.project === project
+    return false
+  }).length
+}
+
+export function throttleCheck(reviewMd, commit = true, meta = {}) {
   // Hash the CONVERSATION section only, not the whole md: the Context header
   // (project name, timestamp) varies between plugin instances that observed
   // the same conversation, and those variants must still dedupe — that is
@@ -735,7 +898,7 @@ export function throttleCheck(reviewMd, commit = true) {
     return false
   }
 
-  const config = parseConfig()
+  const config = meta.config || parseConfig()
   const minInterval = config.min_interval_ms ?? MIN_INTERVAL_DEFAULT_MS
   const now = Date.now()
   const gap = now - lastMs
@@ -747,7 +910,7 @@ export function throttleCheck(reviewMd, commit = true) {
   // Daily cap across all projects: reviews spawned today (file timestamps)
   // must not exceed max_reviews_per_day. Bounds worst-case provider spend
   // even if every other gate fails.
-  const dailyCap = config.max_reviews_per_day ?? MAX_REVIEWS_PER_DAY_DEFAULT
+  const dailyCap = Number(config.max_reviews_per_day ?? MAX_REVIEWS_PER_DAY_DEFAULT) || 0
   if (dailyCap > 0) {
     const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0)
     let today = 0
@@ -763,13 +926,87 @@ export function throttleCheck(reviewMd, commit = true) {
     }
   }
 
+  // Per-location cap (A14): a busy project must not consume the global
+  // budget. Counted from the local ledger because review files are shared by
+  // every location. 0 (local default) disables the extra cap entirely.
+  const project = meta.project || "unknown"
+  const locationHash = meta.location ? locationDigest(meta.location) : null
+  const perProjectCap = Number(config.max_reviews_per_day_per_project) || 0
+  if (perProjectCap > 0) {
+    const effectiveCap = dailyCap > 0 ? Math.min(perProjectCap, dailyCap) : perProjectCap
+    const used = reviewLedgerCount({
+      day: reviewLedgerDay(now),
+      ...(locationHash ? { locationHash } : { project }),
+    })
+    if (used >= effectiveCap) {
+      dbg("THROTTLED: per-location daily cap reached", used, ">=", effectiveCap)
+      return false
+    }
+  }
+
   // Committing calls record the lock; peeking calls (commit: false) leave
   // throttle state untouched so the authoritative gate in
   // runReviewSubprocess can still admit this spawn (issue #14).
   if (commit) {
-    try { writeFileSync(THROTTLE_FILE, `${now}:${contentHash(dedupeKey)}`) } catch {}
+    const digest = contentHash(dedupeKey)
+    try { writeFileSync(THROTTLE_FILE, `${now}:${digest}`) } catch {}
+    const bytes = Buffer.byteLength(reviewMd, "utf8")
+    appendReviewLedger({
+      ts: now,
+      day: reviewLedgerDay(now),
+      project,
+      location: locationHash,
+      messages: typeof meta.messageCount === "number" ? meta.messageCount : null,
+      bytes,
+      tokens: Math.ceil(bytes / 4),
+      session: meta.session ? contentHash(String(meta.session)) : null,
+      trigger: meta.trigger || null,
+      digest,
+    })
   }
   return true
+}
+
+// --- Parallel review slots ----------------------------------------------
+// A cross-process claim directory per allowed concurrent review. Setting
+// max_concurrent_reviews to 0 (local default) keeps the old behaviour of no
+// extra gate. A stale slot (crashed reviewer) is reclaimed after
+// review_timeout_ms. The wrapper removes its slot via its EXIT trap.
+
+export function acquireReviewSlot({ config = parseConfig(), now = Date.now(), slotDir = REVIEW_SLOT_DIR } = {}) {
+  const max = Number(config.max_concurrent_reviews) || 0
+  if (max <= 0) return { acquired: true, slot: null }
+  try { mkdirSync(slotDir, { recursive: true }) } catch { return { acquired: false } }
+  const timeout = Math.max(60000, Number(config.review_timeout_ms) || REVIEW_TIMEOUT_DEFAULT_MS)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    for (let i = 0; i < max; i++) {
+      const slot = join(slotDir, `slot-${i}`)
+      try {
+        mkdirSync(slot)
+        return { acquired: true, slot }
+      } catch (err) {
+        if (err && err.code !== "EEXIST") continue
+        let mtime = 0
+        try { mtime = statSync(slot).mtimeMs } catch { continue }
+        if (now - mtime > timeout) {
+          const stale = `${slot}.stale-${process.pid}-${now}`
+          try { renameSync(slot, stale) } catch {}
+          try { rmSync(stale, { recursive: true, force: true }) } catch {}
+        }
+      }
+    }
+  }
+  return { acquired: false }
+}
+
+export function releaseReviewSlot(slot) {
+  if (!slot) return false
+  try {
+    rmSync(slot, { recursive: true, force: true })
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -848,12 +1085,45 @@ export function maybeSpawnCurator({ cwd, project, env, spawnFn, now = Date.now()
  * callers can write the fallback file.
  */
 // @spec CM-RS-007..CM-RS-013
-export function runReviewSubprocess({ reviewMd, filePrefix = "review", title, cwd, env, messageCount, project, trigger, log = true }) {
-  // Cross-process throttle first: identical content never reviews twice, any
-  // two reviews are separated by min_interval_ms (default 30 min), and a
-  // daily cap bounds total provider spend.
+export function runReviewSubprocess({ reviewMd, filePrefix = "review", title, cwd, env, messageCount, project, trigger, location, session, config, log = true }) {
+  const budgets = config || parseConfig()
+  // A14: bound the prompt before it reaches the wrapper. The retained head is
+  // the durable header/instructions; the newest turns are kept. Local mode
+  // keeps its previous unbounded review text.
+  const limited = budgets.backend && budgets.backend !== "local"
+  const maxBytes = limited ? (Number(budgets.max_review_tokens) || 6000) * 4 : 0
+  const bounded = truncateReview(reviewMd, maxBytes)
+  reviewMd = bounded.text
+  if (bounded.truncated && log) {
+    const bytes = Buffer.byteLength(reviewMd, "utf8")
+    logObs({
+      type: "review_slice",
+      project: project || "unknown",
+      trigger: trigger || "unknown",
+      messages: typeof messageCount === "number" ? messageCount : null,
+      bytes,
+      tokens: Math.ceil(bytes / 4),
+      limit_tokens: Number(budgets.max_review_tokens) || 6000,
+    })
+  }
+
+  // Parallelism gate first: it must not consume the interval/ledger when the
+  // machine is already at max_concurrent_reviews.
+  const slotInfo = acquireReviewSlot({ config: budgets })
+  if (!slotInfo.acquired) {
+    dbg("REVIEW PAUSED: max_concurrent_reviews reached", { project, trigger })
+    if (log) {
+      logObs({ type: "review_paused", reason: "parallelism", project: project || "unknown", trigger: trigger || "unknown" })
+    }
+    return { ok: false, reviewFile: null, reviewMd, throttled: true, paused: true }
+  }
+
+  // Cross-process throttle: identical content never reviews twice, any
+  // two reviews are separated by min_interval_ms (default 3 min), and the
+  // daily/global and per-location caps bound total provider spend.
   // @spec CM-RS-020
-  if (!throttleCheck(reviewMd)) {
+  if (!throttleCheck(reviewMd, true, { config: budgets, project, location, messageCount, session, trigger })) {
+    releaseReviewSlot(slotInfo.slot)
     dbg("REVIEW SUPPRESSED by throttle", { project, trigger })
     if (log) {
       logObs({ type: "review_throttled", project: project || "unknown", trigger: trigger || "unknown" })
@@ -863,7 +1133,13 @@ export function runReviewSubprocess({ reviewMd, filePrefix = "review", title, cw
 
   // @spec CM-RS-007
   const reviewFile = join(REVIEWS_DIR, `${filePrefix}-${Date.now()}.md`)
-  writeFileSync(reviewFile, reviewMd)
+  try {
+    writeFileSync(reviewFile, reviewMd, { mode: 0o600 })
+    try { chmodSync(reviewFile, 0o600) } catch {}
+  } catch (err) {
+    releaseReviewSlot(slotInfo.slot)
+    throw err
+  }
   dbg("REVIEW FILE WRITTEN", reviewFile)
 
   // @spec CM-RS-008, CM-RS-009, CM-RS-010
@@ -872,10 +1148,20 @@ export function runReviewSubprocess({ reviewMd, filePrefix = "review", title, cw
   // limit (32,767 chars) once the review passes ~32 KB and the spawn dies
   // with ENAMETOOLONG (issue #21).
   const args = [reviewFile, "--agent", "autolearn-reviewer", "--title", title]
-  spawnDetached(wrapperCommand(args), {
-    cwd: cwd || process.cwd(),
-    env: { ...process.env, AUTOLEARN_REVIEWER: "1", ...(env || {}) },
-  })
+  try {
+    spawnDetached(wrapperCommand(args), {
+      cwd: cwd || process.cwd(),
+      env: {
+        ...process.env,
+        AUTOLEARN_REVIEWER: "1",
+        ...(slotInfo.slot ? { AUTOLEARN_REVIEW_SLOT: slotInfo.slot } : {}),
+        ...(env || {}),
+      },
+    })
+  } catch (err) {
+    releaseReviewSlot(slotInfo.slot)
+    throw err
+  }
 
   // @spec CM-RS-013
   if (log) {
