@@ -16,9 +16,10 @@ Nothing here is pushed. Every branch exists only in the local clone.
 - The six proposal branches are **stacked**: each one starts at the tip of the
   previous branch and adds one contiguous commit group. Every branch is
   therefore a state that was built and tested as a whole.
-- The branch tips are the original commit IDs. Nothing was cherry-picked,
-  squashed or reordered, so the branches are byte-identical to the reviewed
-  history.
+- The branch tips are the original commit IDs. Nothing was squashed,
+  reordered or rewritten, so branches 1–5 are byte-identical to the reviewed
+  history. Branch 6 starts at `5fc33d3` and adds the A16 documentation commits,
+  cherry-picked so that its tree equals the integration branch.
 
 Why stacked rather than six branches from `main`: the groups genuinely depend
 on each other. The memory backend uses the transport added in group 1, the
