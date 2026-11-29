@@ -32,7 +32,8 @@ The script:
 
 1. copies `plugin/autolearn.js`, `plugin/autolearn-v2.js` and the shared
    `plugin/autolearn-core.mjs` into `~/.config/opencode/plugins/`, and the pi
-   extension into `~/.pi/agent/extensions/` when that harness is present;
+   extension plus the core into `~/.pi/agent/extensions/` (harmless when pi is
+   not installed);
 2. replaces the managed skill directory `~/.agents/skills/autolearn` with the
    version from the repository;
 3. patches `~/.config/opencode/opencode.json`: adds the `plugin` entry for
