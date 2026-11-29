@@ -98,7 +98,8 @@ uv run $HOME/.agents/skills/autolearn/scripts/improve.py observe "<rule>" \
 At the end of a review, run `improve.py due`. For rules that are due,
 follow the escalation protocol in `references/observer.md`;
 `improve.py escalate --apply` updates the appropriate `AGENTS.md` and
-records the rule as written.
+records the rule as written. In LiteLLM mode it records a proposal only and
+never writes `AGENTS.md`; report the suggested rule to the user instead.
 
 Then continue with Step 5 (memory), Step 6 (user profile), Step 7 (skills).
 
@@ -192,9 +193,12 @@ Preference order for skill actions:
 3. CREATE a new skill — only if `proposals recurrence` returned `recurrent=true`
 
 ```bash
-uv run $HOME/.agents/skills/autolearn/scripts/autolearn.py skill create <name> "<description>" --patterns "<comma-separated pattern slugs>"
+uv run $HOME/.agents/skills/autolearn/scripts/autolearn.py skill create <name> "<description>" --patterns "<comma-separated pattern slugs>" --recurrence-evidence "<key terms of the pattern>"
 uv run $HOME/.agents/skills/autolearn/scripts/autolearn.py skill patch <name> "<section>" "<content>"
 ```
+
+`--recurrence-evidence` is required when `skills.backend: litellm`; the CLI
+re-checks it and refuses a non-recurrent creation. Local mode ignores the flag.
 
 The `--patterns` flag links the skill to its motivating wiki pattern
 page(s) in PURPOSE.md. If the skill came from a pattern page, always pass

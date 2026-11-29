@@ -393,6 +393,26 @@ def cmd_due(args):
         print()
 
 
+def _remote_learning_mode() -> bool:
+    """Return True when autolearn uses a LiteLLM memory or skills backend.
+
+    A11: LiteLLM mode never writes AGENTS.md from the observer/reviewer path;
+    it records a proposal instead. A broken configuration fails closed so a
+    missing config cannot silently fall back to the local write behavior.
+    """
+    try:
+        from config import ConfigError, load_config
+    except ImportError:  # standalone install without the autolearn config module
+        return False
+    home = Path(os.environ.get("AUTOLEARN_HOME", Path.home() / ".autolearn"))
+    try:
+        cfg = load_config(home)
+    except ConfigError as exc:
+        print(f"improve: cannot determine learning mode: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    return cfg.memory.backend == "litellm" or cfg.skills.backend == "litellm"
+
+
 @_with_lock
 def cmd_escalate(args):
     data = _read_yaml()
@@ -431,13 +451,17 @@ def cmd_escalate(args):
     dry = args.dry_run
     apply = getattr(args, "apply", False)
     today = date.today().isoformat()
+    remote = _remote_learning_mode()
+    if remote and apply and not dry:
+        print("LiteLLM mode: recording AGENTS.md changes as proposals only; "
+              "no AGENTS.md file will be modified.")
 
     for r, target, projects in actions:
         print(f"RULE: {r['rule']}")
         print(f"  TARGET: {target}")
         print(f"  PROJECTS: {', '.join(projects)}")
 
-        if apply and not dry:
+        if apply and not dry and not remote:
             written = _apply_to_agents_md(r["rule"], r.get("domain", "unknown"), target)
             if written:
                 if not r.get("written_to"):
@@ -451,15 +475,22 @@ def cmd_escalate(args):
         else:
             print(f"  SUGGESTED AGENTS.md ADDITION:")
             print(f"    - {r['rule']}")
+            if remote:
+                print("  → PROPOSAL ONLY (LiteLLM mode): AGENTS.md was not modified")
         print()
 
-        if not dry and not apply:
+        if not dry and (not apply or remote):
             r["escalation"] = target
             r["escalated_at"] = today
+            if remote:
+                r["proposal_only"] = True
 
     if not dry:
         _write_yaml(data)
-        if apply:
+        if apply and remote:
+            print("Escalation recorded as proposal-only. Apply the suggested "
+                  "rules to AGENTS.md yourself; LiteLLM mode never writes it.")
+        elif apply:
             print("Rules applied to AGENTS.md and recorded.")
         else:
             print("Escalation status recorded. Run `confirm` after writing to AGENTS.md.")
@@ -483,6 +514,7 @@ def cmd_confirm(args):
                 r["written_to"] = []
             r["written_to"].append({"path": path, "date": today})
             r["escalation"] = scope
+            r.pop("proposal_only", None)
             _write_yaml(data)
             print(f"Confirmed: {rid} written to {path}")
             return

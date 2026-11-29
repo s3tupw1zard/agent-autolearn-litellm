@@ -7,6 +7,7 @@ Commands:
   user add/remove/list               Manage user profile
   skill create/patch/archive/list    Manage agent-created skills
   skill usage                        Show skill usage telemetry
+  skill sync                         Synchronize published skills (LiteLLM mode)
   curator run/status                 Run skill consolidation and cleanup
   search init/query/sessions/status  FTS5 full-text search over past sessions
   sync login/logout/export-key       E2E-encryption key management
@@ -88,6 +89,7 @@ from storage import (
     require_skills_backend,
 )
 from litellm_skills import SkillsHubError
+import skill_sync
 
 # Certified Procedures subsystem (outcome index + falsify + shortcuts).
 # See docs/designs/certified-procedures/LLD.md.
@@ -98,6 +100,7 @@ import shortcuts
 # Long-horizon skill loop (proposer + pruner).
 # See docs/designs/long-horizon-skills/LLD.md.
 import proposer
+import learning_policy
 
 # Wiki layer (persistent pattern store + skill-impact ledger).
 # See docs/designs/wiki-layer/LLD.md.
@@ -430,6 +433,26 @@ def _scan_skill_dirs_for_repair() -> dict:
     return found
 
 
+def _record_skill_decision(signal, sessions_count: int, *, mode: str,
+                           skill: str = "", source: str = "review",
+                           benefit: str = "") -> dict:
+    """Classify and append a memory-vs-skill decision in LiteLLM mode.
+
+    One-off patterns are recorded as ``memory`` decisions but never create a
+    skill. The audit file stays local; it is not read back by the learning loop.
+    """
+    record = learning_policy.decide_skill(
+        signal=signal, sessions_count=int(sessions_count or 0),
+        threshold=learning_policy.recurrence_threshold(),
+        mode=mode, benefit=benefit)
+    try:
+        learning_policy.append_decision(
+            ACTIVE_PERSONA_DIR, record, source=source, skill=skill)
+    except OSError as exc:
+        print(f"(learning decision not recorded: {exc})", file=sys.stderr)
+    return record
+
+
 # @spec LH-PROP-001..003 — full proposer loop as a single CLI entry point
 def cmd_proposals_scan(args):
     """scan -> verify -> promote. Self-contained for frequent (scheduled) runs."""
@@ -445,6 +468,10 @@ def cmd_proposals_scan(args):
         print(f"Promoted {len(promo['created'])} new skill(s): {', '.join(promo['created'])}")
     if promo["skipped_already_existed"]:
         print(f"({len(promo['skipped_already_existed'])} proposal(s) matched an existing skill)")
+    if promo.get("deferred"):
+        print(f"Deferred {len(promo['deferred'])} proposal(s) to the next run "
+              f"(LiteLLM budget max_skill_changes_per_review): "
+              f"{', '.join(promo['deferred'])}")
 
 
 # @spec LH-PROP-003 — auto-promote verified proposals to skills (gated by falsify)
@@ -458,9 +485,14 @@ def promote_proposals() -> dict:
     proposals = proposer._load(ACTIVE_PERSONA_DIR)
     ready = [p for p in proposals.values()
              if p.get("status") == "pending" and p.get("verified") is True]
-    created, skipped = [], []
+    created, skipped, deferred = [], [], []
     config = backend_config()
-    backend = skills_backend() if config.skills.backend == "litellm" else None
+    backend = skills_backend(config) if config.skills.backend == "litellm" else None
+    # A11: in LiteLLM mode one review run may create at most the configured
+    # number of skills. Excess ready proposals stay pending for the next run.
+    # Local mode keeps its existing uncapped behavior.
+    limit = (int(config.budgets.max_skill_changes_per_review)
+             if backend is not None else None)
     usage = backend.load_usage() if backend is not None else load_usage()
     for p in ready:
         name = slugify((p.get("request_summary") or p.get("common_resolution") or "skill"))[:60]
@@ -472,6 +504,9 @@ def promote_proposals() -> dict:
             p["status"] = "promoted"
             p["promoted_skill"] = name
             skipped.append(name)
+            continue
+        if limit is not None and len(created) >= limit:
+            deferred.append(name)
             continue
         desc = (p.get("request_summary") or "Auto-promoted from a recurring cross-session pattern.")[:200]
         cmd = p.get("common_resolution") or ""
@@ -504,6 +539,12 @@ def promote_proposals() -> dict:
             "last_activity_at": date.today().isoformat(), "state": "active",
             "promoted_from": p.get("id"),
         }
+        if backend is not None:
+            _record_skill_decision(
+                p.get("request_summary") or cmd or name,
+                p.get("sessions_count", 0),
+                mode="litellm", skill=name, source="proposer",
+                benefit="auto-promoted after falsification of the common resolution")
         if backend is None:
             link_path = AGENTS_SKILLS_DIR / name
             AGENTS_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
@@ -534,7 +575,8 @@ def promote_proposals() -> dict:
     else:
         backend.save_usage(usage)
     proposer._save(ACTIVE_PERSONA_DIR, proposals)
-    return {"created": created, "skipped_already_existed": skipped}
+    return {"created": created, "skipped_already_existed": skipped,
+            "deferred": deferred}
 
 
 # @spec LH-PRUNE-001 — never-used pruner (use_count × age)
@@ -774,8 +816,8 @@ def memory_registry(*, initialize=False, local_only=False) -> MemoryBackend:
     )
 
 
-def skills_backend() -> SkillsBackend:
-    return open_skills_backend(backend_config(), SKILLS_DIR, ARCHIVE_DIR, USAGE_FILE)
+def skills_backend(config: AutolearnConfig | None = None) -> SkillsBackend:
+    return open_skills_backend(config or backend_config(), SKILLS_DIR, ARCHIVE_DIR, USAGE_FILE)
 
 
 def refresh_context():
@@ -1083,10 +1125,35 @@ def cmd_user_list(args):
 
 # @spec SM-SC-001, SM-SC-002, SM-SC-003, SM-SC-004, SM-SC-005
 def cmd_skill_create(args):
-    backend = skills_backend()
+    config = backend_config()
+    backend = skills_backend(config)
     ensure_dirs()
     name = slugify(args.name)
     desc = args.description
+
+    # A11: in LiteLLM skills mode a new skill requires cross-session recurrence
+    # evidence. One-off patterns go to memory or a wiki pattern instead. Local
+    # mode keeps its existing ungated behavior.
+    if config.skills.backend == "litellm":
+        evidence = (getattr(args, "recurrence_evidence", "") or "").strip()
+        if not evidence:
+            print("Refusing to create a skill in LiteLLM mode: pass "
+                  "--recurrence-evidence with the recurring request terms. "
+                  "No skill was created.", file=sys.stderr)
+            sys.exit(1)
+        recurrence = proposer.is_recurrent(ACTIVE_PERSONA_DIR, evidence)
+        sessions_count = int(recurrence.get("sessions_count", 0))
+        if not recurrence.get("recurrent"):
+            decision = _record_skill_decision(
+                evidence, sessions_count, mode="litellm",
+                skill=name, source="review")
+            print(f"Refusing to create a skill in LiteLLM mode: the pattern "
+                  f"recurs in {decision['sessions_count']} session(s), below the "
+                  f"{decision['threshold']}-session threshold. Record it with "
+                  f"`autolearn.py memory add` or a wiki pattern instead. "
+                  f"No skill was created.", file=sys.stderr)
+            sys.exit(1)
+
     skill_dir = SKILLS_DIR / name
 
     content = f"""---
@@ -1122,6 +1189,12 @@ TODO: Add specific instructions based on observed patterns.
     }
     ensure_dirs()
     backend.save_usage(usage)
+
+    if config.skills.backend == "litellm":
+        _record_skill_decision(
+            evidence, sessions_count, mode="litellm", skill=name,
+            source="review",
+            benefit=f"created after recurrence in {sessions_count} sessions")
 
     # @spec WIKI-IMP-001, WIKI-SKL-001 — harness-written ledger + provenance
     if wiki_layer.enabled(ACTIVE_PERSONA_DIR):
@@ -1282,6 +1355,22 @@ def cmd_skill_usage(args):
         print("No usage data.")
         return
     print(json.dumps(usage, indent=2))
+
+# @spec SKILL-SYNC-CLI — authorized managed-skill synchronization (A10).
+def cmd_skill_sync(args):
+    paths = skill_sync.SyncPaths.for_persona(ACTIVE_PERSONA_DIR, AGENTS_SKILLS_DIR)
+    report = skill_sync.run_sync_locked(
+        backend_config(),
+        paths,
+        persona=ACTIVE_PERSONA,
+        project=memory_project(),
+        allow=args.allow or (),
+        dry_run=args.dry_run,
+        offline=args.offline,
+    )
+    print(skill_sync.render_report(report, as_json=args.json))
+    if report.exit_code:
+        sys.exit(report.exit_code)
 
 
 # @spec SM-LC-001, SM-LC-002, SM-LC-003, SM-LC-004
@@ -2555,6 +2644,8 @@ def main():
     sk_create.add_argument("name", help="Skill name")
     sk_create.add_argument("description", help="Skill description")
     sk_create.add_argument("--patterns", default="", help="Comma-separated wiki pattern slugs motivating this skill (recorded in PURPOSE.md)")
+    sk_create.add_argument("--recurrence-evidence", default="", metavar="TERMS",
+                           help="Recurring request terms; required in LiteLLM skills mode to prove cross-session recurrence")
     sk_patch = sk_sub.add_parser("patch", help="Patch an existing skill")
     sk_patch.add_argument("name", help="Skill name")
     sk_patch.add_argument("section", help="Section to patch")
@@ -2563,6 +2654,11 @@ def main():
     sk_archive.add_argument("name", help="Skill name")
     sk_sub.add_parser("list", help="List all agent-created skills")
     sk_sub.add_parser("usage", help="Show usage telemetry")
+    sk_sync = sk_sub.add_parser("sync", help="Synchronize authorized published skills (LiteLLM mode)")
+    sk_sync.add_argument("--dry-run", action="store_true", help="Report planned changes without writing")
+    sk_sync.add_argument("--json", action="store_true", help="Emit the report as JSON")
+    sk_sync.add_argument("--offline", action="store_true", help="Use the last good local state without hub access")
+    sk_sync.add_argument("--allow", action="append", default=[], metavar="NAME", help="Allowlist a published skill for this project")
 
     cur = sub.add_parser("curator", help="Skill lifecycle management", parents=[persona_parent])
     cur_sub = cur.add_subparsers(dest="subcommand")
@@ -2730,6 +2826,7 @@ def main():
             "archive": cmd_skill_archive,
             "list": cmd_skill_list,
             "usage": cmd_skill_usage,
+            "sync": cmd_skill_sync,
         },
         "curator": {
             "run": cmd_curator_run,

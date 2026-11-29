@@ -168,9 +168,12 @@ confirmed against a running proxy.
   [skills-hub.md](skills-hub.md).
 - **A09**: approval service; no admin keys in the agent; revision/digest-bound
   checks.
-- **A11**: learning continuity — routing direct wiki/rule/Inspector writes
-  once an approved pattern record type exists; `AGENTS.md` as proposal-only in
-  remote mode; curator reinforcement consumption in remote mode.
+- **A11**: learning continuity — implemented in
+  [learning-lifecycle.md](learning-lifecycle.md): recurrence-gated skill
+  creation in LiteLLM mode, the per-run skill cap, proposal-only `AGENTS.md`
+  changes and the local decision audit record. Direct wiki/rule/Inspector write
+  routing and curator reinforcement consumption in remote mode remain open;
+  curator `run` stays local-only.
 - **A14**: privacy budgets; raw conversation-derived content never goes
   central.
 - **A11/A15**: `retention.py:165–187` still defines a module-level

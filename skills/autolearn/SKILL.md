@@ -142,7 +142,8 @@ broadly, replace the narrow entry with the general one.
   patch) per review cycle. Everything else waits for the next cycle.
 - **Recurrence gate for creation**: never `skill create` without verifying
   the pattern recurs across sessions (`proposals recurrence`); route
-  single-session patterns to the wiki instead.
+  single-session patterns to the wiki instead. In LiteLLM skills mode, pass
+  the same terms as `--recurrence-evidence`.
 - **Never delete skills** — archive only; archives are recoverable.
 - **Never touch user-installed skills** — only skills autolearn created.
 - **Never write secrets** to memory, profiles, or skills.
