@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -101,10 +102,13 @@ import shortcuts
 # See docs/designs/long-horizon-skills/LLD.md.
 import proposer
 import learning_policy
+import litellm_decisions
 
 # Wiki layer (persistent pattern store + skill-impact ledger).
 # See docs/designs/wiki-layer/LLD.md.
 import wiki as wiki_layer
+
+_LOG = logging.getLogger(__name__)
 
 # @spec KS-MEM-020
 DATA_HOME = Path(os.environ.get("AUTOLEARN_HOME", Path.home() / ".autolearn"))
@@ -433,18 +437,53 @@ def _scan_skill_dirs_for_repair() -> dict:
     return found
 
 
+def _learning_advisory(config, *, signal, sessions_count: int, threshold: int):
+    """Return an optional second opinion, never a gate or a write authorization.
+
+    A12 only asks for advice near the deterministic recurrence boundary. Any
+    disabled state, missing configuration, budget exhaustion or transport
+    failure is ignored so the deterministic decision and the caller's outcome
+    stay exactly as they were.
+    """
+    decisions = getattr(config, "decisions", None) if config is not None else None
+    if decisions is None or not decisions.enabled:
+        return None
+    if int(sessions_count or 0) not in {max(0, int(threshold) - 1), int(threshold)}:
+        return None
+    try:
+        with litellm_decisions.LiteLLMDecisions(
+            config, budget_path=DATA_HOME / "decisions-budget.json",
+            run_key=("learning-advisory", str(DATA_HOME)),
+        ) as client:
+            return client.decide(
+                litellm_decisions.learning_advisory_input(signal, sessions_count, threshold),
+                litellm_decisions.learning_advisory_questions(),
+            )
+    except (litellm_decisions.DecisionsError, LiteLLMError, ConfigError) as exc:
+        # Advisory only: keep the deterministic record and let the caller finish.
+        _LOG.debug("learning decision advisory skipped: %s", exc)
+        return None
+
+
 def _record_skill_decision(signal, sessions_count: int, *, mode: str,
                            skill: str = "", source: str = "review",
-                           benefit: str = "") -> dict:
+                           benefit: str = "", config=None) -> dict:
     """Classify and append a memory-vs-skill decision in LiteLLM mode.
 
     One-off patterns are recorded as ``memory`` decisions but never create a
     skill. The audit file stays local; it is not read back by the learning loop.
+    An optional A12 advisory is attached to that audit record only; it never
+    changes ``decision`` and never authorizes a skill or memory write.
     """
+    threshold = learning_policy.recurrence_threshold()
     record = learning_policy.decide_skill(
         signal=signal, sessions_count=int(sessions_count or 0),
-        threshold=learning_policy.recurrence_threshold(),
-        mode=mode, benefit=benefit)
+        threshold=threshold, mode=mode, benefit=benefit)
+    advisory = (_learning_advisory(
+        config, signal=signal, sessions_count=sessions_count, threshold=threshold)
+        if mode == "litellm" else None)
+    if advisory is not None:
+        record["advisory"] = advisory
     try:
         learning_policy.append_decision(
             ACTIVE_PERSONA_DIR, record, source=source, skill=skill)
@@ -544,7 +583,8 @@ def promote_proposals() -> dict:
                 p.get("request_summary") or cmd or name,
                 p.get("sessions_count", 0),
                 mode="litellm", skill=name, source="proposer",
-                benefit="auto-promoted after falsification of the common resolution")
+                benefit="auto-promoted after falsification of the common resolution",
+                config=config)
         if backend is None:
             link_path = AGENTS_SKILLS_DIR / name
             AGENTS_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1146,7 +1186,7 @@ def cmd_skill_create(args):
         if not recurrence.get("recurrent"):
             decision = _record_skill_decision(
                 evidence, sessions_count, mode="litellm",
-                skill=name, source="review")
+                skill=name, source="review", config=config)
             print(f"Refusing to create a skill in LiteLLM mode: the pattern "
                   f"recurs in {decision['sessions_count']} session(s), below the "
                   f"{decision['threshold']}-session threshold. Record it with "
@@ -1193,7 +1233,7 @@ TODO: Add specific instructions based on observed patterns.
     if config.skills.backend == "litellm":
         _record_skill_decision(
             evidence, sessions_count, mode="litellm", skill=name,
-            source="review",
+            source="review", config=config,
             benefit=f"created after recurrence in {sessions_count} sessions")
 
     # @spec WIKI-IMP-001, WIKI-SKL-001 — harness-written ledger + provenance
