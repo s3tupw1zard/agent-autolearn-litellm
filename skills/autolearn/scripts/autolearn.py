@@ -85,7 +85,9 @@ from storage import (
     open_remote_memory,
     open_skills_backend,
     require_local_backend,
+    require_skills_backend,
 )
+from litellm_skills import SkillsHubError
 
 # Certified Procedures subsystem (outcome index + falsify + shortcuts).
 # See docs/designs/certified-procedures/LLD.md.
@@ -457,19 +459,20 @@ def promote_proposals() -> dict:
     ready = [p for p in proposals.values()
              if p.get("status") == "pending" and p.get("verified") is True]
     created, skipped = [], []
-    usage = load_usage()
+    config = backend_config()
+    backend = skills_backend() if config.skills.backend == "litellm" else None
+    usage = backend.load_usage() if backend is not None else load_usage()
     for p in ready:
         name = slugify((p.get("request_summary") or p.get("common_resolution") or "skill"))[:60]
         if not name:
             name = "skill"
         skill_dir = SKILLS_DIR / name
         skill_file = skill_dir / "SKILL.md"
-        if skill_file.exists() or name in usage:
+        if name in usage or (backend is None and skill_file.exists()):
             p["status"] = "promoted"
             p["promoted_skill"] = name
             skipped.append(name)
             continue
-        skill_dir.mkdir(parents=True, exist_ok=True)
         desc = (p.get("request_summary") or "Auto-promoted from a recurring cross-session pattern.")[:200]
         cmd = p.get("common_resolution") or ""
         content = (
@@ -484,20 +487,31 @@ def promote_proposals() -> dict:
             f"{p.get('sessions_count', 0)} sessions, and the direct invocation was "
             "verified to pass. Replace this TODO with concrete procedural steps.\n"
         )
-        skill_file.write_text(content)
+        if backend is None:
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            skill_file.write_text(content)
+        else:
+            try:
+                backend.create(name, content)
+            except FileExistsError:
+                p["status"] = "promoted"
+                p["promoted_skill"] = name
+                skipped.append(name)
+                continue
         usage[name] = {
             "created_by": "autolearn", "created_at": date.today().isoformat(),
             "use_count": 0, "patch_count": 0,
             "last_activity_at": date.today().isoformat(), "state": "active",
             "promoted_from": p.get("id"),
         }
-        link_path = AGENTS_SKILLS_DIR / name
-        AGENTS_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
-        if not link_path.exists():
-            try:
-                link_path.symlink_to(skill_dir)
-            except OSError:
-                pass
+        if backend is None:
+            link_path = AGENTS_SKILLS_DIR / name
+            AGENTS_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+            if not link_path.exists():
+                try:
+                    link_path.symlink_to(skill_dir)
+                except OSError:
+                    pass
         p["status"] = "promoted"
         p["promoted_skill"] = name
         # @spec WIKI-IMP-003, WIKI-SKL-001 — ledger + provenance for promoted skills
@@ -515,7 +529,10 @@ def promote_proposals() -> dict:
             except Exception:
                 pass
         created.append(name)
-    save_usage(usage)
+    if backend is None:
+        save_usage(usage)
+    else:
+        backend.save_usage(usage)
     proposer._save(ACTIVE_PERSONA_DIR, proposals)
     return {"created": created, "skipped_already_existed": skipped}
 
@@ -1122,11 +1139,17 @@ TODO: Add specific instructions based on observed patterns.
             print(f"(wiki ledger/provenance skipped: {exc})")
 
     link_path = AGENTS_SKILLS_DIR / name
-    AGENTS_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
-    if not link_path.exists():
-        link_path.symlink_to(skill_dir)
-
-    print(f"Created skill: {name} at {skill_dir} (linked to {link_path})")
+    if backend.is_local:
+        AGENTS_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+        if not link_path.exists():
+            link_path.symlink_to(skill_dir)
+        print(f"Created skill: {name} at {skill_dir} (linked to {link_path})")
+    else:
+        mutation = backend.last_mutation or {}
+        if mutation.get("status") == "pending_review":
+            print(f"Submitted skill for review: {name} (submission: {mutation.get('submission_id')})")
+        else:
+            print(f"Uploaded skill: {name} to the LiteLLM Skills Hub")
 
 
 # @spec SM-SP-001, SM-SP-002, SM-SP-003, SM-SP-004, SM-SP-005
@@ -1191,7 +1214,14 @@ def cmd_skill_patch(args):
         except Exception as exc:
             print(f"(wiki ledger/provenance skipped: {exc})")
 
-    print(f"Patched skill: {name} (section: {section})")
+    if backend.is_local:
+        print(f"Patched skill: {name} (section: {section})")
+    else:
+        mutation = backend.last_mutation or {}
+        if mutation.get("status") == "pending_review":
+            print(f"Submitted skill update for review: {name} (submission: {mutation.get('submission_id')})")
+        else:
+            print(f"Uploaded skill update: {name}")
 
 
 # @spec SM-SA-001, SM-SA-002, SM-SA-003, SM-SA-004, SM-SA-005
@@ -2814,7 +2844,10 @@ def main():
                 require_local_backend(config, "memory")
             remote_memory = uses_memory and config.memory.backend == "litellm"
             if uses_skills:
-                require_local_backend(config, "skills")
+                if fn in (cmd_ui, cmd_curator_run, cmd_topics_scan):
+                    require_local_backend(config, "skills")
+                else:
+                    require_skills_backend(config)
         owns_initialization = fn in (
             cmd_memory_import, cmd_memory_export, cmd_memory_status, cmd_sync_push, cmd_sync_pull,
             cmd_queue_status, cmd_queue_flush,
@@ -2824,6 +2857,9 @@ def main():
         fn(args)
     except ConfigError as exc:
         print(f"Autolearn configuration error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except SkillsHubError as exc:
+        print(f"Autolearn skills error: {exc}", file=sys.stderr)
         sys.exit(1)
     except (LiteLLMError, RecordError) as exc:
         print(f"Autolearn memory error: {exc}", file=sys.stderr)

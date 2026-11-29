@@ -10,6 +10,7 @@ from typing import Literal, Protocol
 
 from config import AutolearnConfig, ConfigError
 from litellm_memory import LiteLLMMemoryBackend
+from litellm_skills import LiteLLMSkillsBackend
 from memory_queue import MemoryQueue
 from registry import MemoryRegistry
 
@@ -44,6 +45,8 @@ class SkillsBackend(Protocol):
 
 class LocalSkillsBackend:
     """Use the existing skill directories and .usage.json representation."""
+
+    is_local = True
 
     def __init__(self, skills_dir: Path, archive_dir: Path, usage_file: Path):
         self.skills_dir = skills_dir
@@ -106,9 +109,13 @@ def require_local_backend(config: AutolearnConfig, family: Literal["memory", "sk
     if selection.backend == "local":
         return
     _require_storage_settings(config, family)
-    if family == "memory":
-        raise ConfigError("this command requires the local memory backend")
-    raise ConfigError(f"{family} LiteLLM backend is not available yet")
+    raise ConfigError(f"this command requires the local {family} backend")
+
+
+def require_skills_backend(config: AutolearnConfig) -> None:
+    """Fail closed before initialization when the remote Skills Hub is incomplete."""
+    if config.skills.backend == "litellm":
+        _require_storage_settings(config, "skills")
 
 
 def _require_storage_settings(config: AutolearnConfig, family: str) -> None:
@@ -141,5 +148,7 @@ def open_remote_memory(
 def open_skills_backend(
     config: AutolearnConfig, skills_dir: Path, archive_dir: Path, usage_file: Path
 ) -> SkillsBackend:
-    require_local_backend(config, "skills")
-    return LocalSkillsBackend(skills_dir, archive_dir, usage_file)
+    if config.skills.backend == "local":
+        return LocalSkillsBackend(skills_dir, archive_dir, usage_file)
+    _require_storage_settings(config, "skills")
+    return LiteLLMSkillsBackend(config, skills_dir, archive_dir, usage_file)

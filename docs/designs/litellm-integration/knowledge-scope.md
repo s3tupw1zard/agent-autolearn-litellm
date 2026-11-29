@@ -154,16 +154,18 @@ Stays local (not hub material):
 - Symlinks and install roots (`~/.agents/skills`) — machine-local install
   state; A10 owns the managed-install and sync policy.
 
-Open A08 decisions carried over from A01: connected DB, allowed routes,
-managed-name policy, upload/deployment caps, private/disabled behavior and
-role-separated provisioning. No Skills Hub code exists yet; `skills.backend:
-litellm` fails closed with "skills LiteLLM backend is not available yet"
-until A08 ships.
+Open A08 deployment decisions carried over from A01: connected DB, allowed
+routes, managed-name policy, upload/deployment caps, private/disabled behavior
+and role-separated provisioning. A08 now implements the adapter and fails
+closed before local initialization when the storage key or base URL is missing;
+see [A08 Skills Hub](skills-hub.md). None of the deployment decisions have been
+confirmed against a running proxy.
 
 ## Open follow-ups
 
 - **A08**: Skills Hub adapter; submission of promoted artifacts under the
-  transport contract above.
+  transport contract above. Implemented in `litellm_skills.py`; see
+  [skills-hub.md](skills-hub.md).
 - **A09**: approval service; no admin keys in the agent; revision/digest-bound
   checks.
 - **A11**: learning continuity — routing direct wiki/rule/Inspector writes
