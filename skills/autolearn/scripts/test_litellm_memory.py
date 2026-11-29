@@ -15,6 +15,7 @@ import pytest
 from config import ConfigError, load_config
 from litellm_memory import ConflictError, RecordError
 from litellm_transport import ErrorKind, LiteLLMError
+import retention
 from registry import new_record
 from storage import open_memory_backend
 
@@ -185,6 +186,39 @@ def test_roundtrip_keys_and_diff_save(make_backend, tmp_path):
         backend.update({"id": record["id"], "future": {}})
     assert [method for method, *_ in proxy.calls if method not in ("GET", "POST")] == []
 
+
+def test_retention_scoring_and_eviction_write_remote_events(make_backend):
+    proxy, make = make_backend
+    backend = make()
+    fresh = new_record("Fresh synthetic rule", "memory", created_at="2026-06-01")
+    stale = new_record("Stale synthetic rule", "user", created_at="2020-01-01")
+    backend.save([fresh, stale])
+    proxy.calls.clear()
+
+    summary = retention.score_all(backend, now="2026-06-02")
+    assert summary == {"total": 2, "hot": 1, "warm": 0, "cold": 0, "evictable": 1}
+    scored = {record["id"]: record for record in make().load()}
+    assert scored[fresh["id"]]["tier"] == "hot"
+    assert scored[stale["id"]]["tier"] == "evictable"
+    assert scored[fresh["id"]]["retention_score"] > scored[stale["id"]]["retention_score"]
+    assert scored[fresh["id"]]["scored_at"] == "2026-06-02"
+    assert {method for method, *_ in proxy.calls} <= {"GET", "POST"}
+    assert not [path for method, path, *_ in proxy.calls if method in ("PUT", "PATCH")]
+
+    dry_run = retention.evict(backend, now="2026-06-02", dry_run=True)
+    assert dry_run["evicted"] == 0
+    assert [candidate["id"] for candidate in dry_run["candidates"]] == [stale["id"]]
+    assert make().load_active() == [scored[fresh["id"]], scored[stale["id"]]]
+
+    result = retention.evict(backend, now="2026-06-02")
+    assert result["evicted"] == 1
+    independent = make()
+    assert independent.load_active() == [scored[fresh["id"]]]
+    evicted = independent.get(stale["id"])
+    assert (evicted["status"], evicted["evicted_at"]) == ("evicted", "2026-06-02")
+    assert evicted["text"] == stale["text"]
+    base = next(row for key, row in proxy.rows.items() if "/evt/" not in key)
+    assert base["metadata"]["record"]["status"] == "active"
 
 def test_paginated_scope_filtering_and_deduplication(make_backend):
     proxy, make = make_backend
