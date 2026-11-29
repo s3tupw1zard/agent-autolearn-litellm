@@ -44,15 +44,28 @@ export default {
       return
     }
 
-    core.ensureStore()
+    const backend = await core.memoryBackend()
+    const localMemory = backend === "local"
+    core.ensureStore({ localMemory })
     let config = core.parseConfig()
     const directory = ctx?.location?.directory || ctx?.directory || process.cwd()
     const projectName = () => String(directory).split("/").pop() || "unknown"
 
     core.dbg("PLUGIN LOADED (v2)", { directory, version: ctx?.app?.version })
 
-    core.injectInstructions()
-    core.composeContext()
+    core.injectInstructions({ localMemory })
+    let recall
+    if (localMemory) {
+      core.composeContext()
+    } else if (typeof ctx.session?.hook === "function") {
+      // The service can host multiple locations; never use a process-wide
+      // AGENT_PROJECT_NAME or a directory basename to select their records.
+      const project = core.recallProject(ctx.location?.directory, ctx.options?.project)
+      recall = core.createRecallHook({ backend, project })
+      await ctx.session.hook("context", recall.context)
+    } else {
+      console.warn("[autolearn] This OpenCode version does not support the LiteLLM recall hook.")
+    }
     core.syncBackground("pull")
 
     // per-session review state (location-scoped stream)
@@ -171,6 +184,13 @@ export default {
       const sid = data.sessionID
 
       switch (type) {
+        case "session.compaction.ended":
+          if (sid) recall?.endSection(sid, event.durable?.seq)
+          break
+        case "session.deleted":
+          if (sid) recall?.forgetSession(sid)
+          break
+
         case "session.created": {
           // Review subprocess sessions are top-level sessions in this
           // service's event stream; mark them so we never count or review

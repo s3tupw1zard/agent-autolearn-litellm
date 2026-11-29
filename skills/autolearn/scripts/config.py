@@ -87,6 +87,7 @@ class IdentityConfig:
 @dataclass(frozen=True)
 class BudgetConfig:
     context_budget_chars: int = 3000
+    context_budget_tokens: int = 1500
     review_threshold: int = 5
     max_conversation_buffer: int = 50
     min_interval_ms: int = 180_000
@@ -258,6 +259,7 @@ def _identity_map(value, field_name: str) -> Mapping[str, str]:
 def _budgets(raw: dict, legacy: dict, env: Mapping[str, str]) -> BudgetConfig:
     bounds = {
         "context_budget_chars": (1, 100_000),
+        "context_budget_tokens": (1, 16_000),
         "review_threshold": (0, 10_000),
         "max_conversation_buffer": (0, 10_000),
         "min_interval_ms": (0, 86_400_000),
@@ -292,8 +294,10 @@ def load_config(
     _check_keys(raw, ("memory", "skills", "litellm", "identity", "budgets"), "litellm.yaml")
 
     memory = _section(raw, "memory", MemoryConfig(), env)
+    memory_backend = _choice(memory["backend"], "memory.backend", ("local", "litellm"))
     skills = _section(raw, "skills", SkillsConfig(), env)
-    proxy = _section(raw, "litellm", LiteLLMConfig(), env)
+    proxy_defaults = LiteLLMConfig(cache_ttl_seconds=300 if memory_backend == "litellm" else 0)
+    proxy = _section(raw, "litellm", proxy_defaults, env)
     identity = raw.get("identity", {})
     if not isinstance(identity, dict):
         raise ConfigError("identity: expected a mapping")
@@ -309,7 +313,7 @@ def load_config(
 
     return AutolearnConfig(
         memory=MemoryConfig(
-            backend=_choice(memory["backend"], "memory.backend", ("local", "litellm")),
+            backend=memory_backend,
             scope=_choice(memory["scope"], "memory.scope", ("user", "team")),
             conflict_strategy=_choice(
                 memory["conflict_strategy"], "memory.conflict_strategy", ("immutable_events",),

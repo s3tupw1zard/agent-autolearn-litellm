@@ -57,7 +57,14 @@ export default function autolearnPi(pi: ExtensionAPI) {
     return
   }
 
-  core.ensureStore()
+  const memoryBackend = core.memoryBackend()
+  if (memoryBackend === "local") core.ensureStore()
+  else void memoryBackend.then(backend => {
+    core.ensureStore({ localMemory: backend === "local" })
+    if (backend !== "local") console.warn("[autolearn] LiteLLM recall requires the OpenCode v2 plugin.")
+  }).catch(() => {
+    console.warn("[autolearn] Could not initialize the store.")
+  })
   // `config` must be mutable — re-read at every trigger point so live edits
   // to config.yaml take effect without a reload (same as the v2 shell).
   let config = core.parseConfig()
@@ -186,6 +193,7 @@ export default function autolearnPi(pi: ExtensionAPI) {
   // message, later turns are no-ops unless a review rewrote memory.context.md.
   pi.on("before_agent_start", async (event: AnyEvent) => {
     try {
+      if (await memoryBackend !== "local") return undefined
       let memory = ""
       try { memory = readFileSync(core.MEMORY_FILE, "utf-8") } catch {}
       if (!memory.trim()) return undefined
