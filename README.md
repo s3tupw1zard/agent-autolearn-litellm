@@ -261,6 +261,16 @@ Full design documentation lives in `docs/`:
 - [`docs/high-level-design.md`](docs/high-level-design.md) — architecture, decisions, risk matrix. Each feature and decision is marked `shipped`, `partial`, or `planned`.
 - [`docs/designs/`](docs/designs/) — 8 LLDs and 11 EARS specifications covering all shipped features (conversation monitoring, knowledge store, skill management, review agent, session search, sync encryption, sync protocol, multi-persona). See [`docs/README.md`](docs/README.md) for the status-indexed overview.
 
+## Optional central backend (LiteLLM)
+
+Memory and skills can optionally live in a LiteLLM proxy that you operate
+yourself, with an isolated approver service for skill publication. Local mode
+stays the default. Setup, roles, backends, migration, security, costs and the
+still-open live checks are documented in
+[`docs/litellm-integration/`](docs/litellm-integration/README.md); the
+source-pinned design record is in
+[`docs/designs/litellm-integration/`](docs/designs/litellm-integration/).
+
 ## Curator scheduling
 
 The curator runs **automatically** — there is no scheduler to install. After
@@ -322,7 +332,7 @@ Autolearn records conversation excerpts locally to learn from them. By default *
 
 - All data lives under `~/.autolearn/` and `~/.agent-improvement/`.
 - Messages are redacted of likely secrets (API keys, tokens, passwords) before buffering.
-- The adapters and core CLI do not make outbound network requests. Sync is opt-in and E2E-encrypted: the adapter auto-pulls on session start and auto-pushes after reviews when `AUTOLEARN_SYNC_API_KEY` is set. Two interchangeable backends: **Fastify** (self-hosted, free, `sync-server/`) or **Convex** (managed, `sync-convex/`). See [`docs/high-level-design.md`](docs/high-level-design.md) Decisions 5–7.
+- The adapters and core CLI do not make outbound network requests unless you explicitly enable the central LiteLLM backend or encrypted sync. Sync is opt-in and E2E-encrypted: the adapter auto-pulls on session start and auto-pushes after reviews when `AUTOLEARN_SYNC_API_KEY` is set. Two interchangeable backends: **Fastify** (self-hosted, free, `sync-server/`) or **Convex** (managed, `sync-convex/`). See [`docs/high-level-design.md`](docs/high-level-design.md) Decisions 5–7. The LiteLLM backend is plaintext at the proxy; see [`docs/litellm-integration/security.md`](docs/litellm-integration/security.md).
 - To wipe everything: `rm -rf ~/.autolearn ~/.agent-improvement` and remove the plugin/instructions entries from `~/.config/opencode/opencode.json` plus the two files from `~/.pi/agent/extensions/`.
 
 ## Uninstall

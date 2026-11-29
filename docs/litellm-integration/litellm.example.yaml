@@ -1,0 +1,64 @@
+# Autolearn central-backend configuration example.
+#
+# Copy to ${AUTOLEARN_HOME:-$HOME/.autolearn}/litellm.yaml and replace the
+# placeholders. Never store credentials here: every key field is a reference
+# to an environment variable. Unknown keys, duplicate keys and invalid values
+# are rejected as a whole configuration.
+#
+# The chosen backend fails closed: "litellm" never falls back to local files.
+
+memory:
+  backend: local            # local | litellm
+  scope: user               # user | team (server-side authorization still applies)
+  conflict_strategy: immutable_events
+
+skills:
+  backend: local            # local | litellm
+
+litellm:
+  base_url: https://proxy.example          # replace with your proxy origin
+  storage_key_ref: env:AUTOLEARN_LITELLM_STORAGE_KEY
+  model_key_ref: env:AUTOLEARN_LITELLM_MODEL_KEY
+  connect_timeout_seconds: 5
+  read_timeout_seconds: 30
+  deadline_seconds: 60
+  max_retries: 2
+  backoff_initial_seconds: 0.5
+  backoff_max_seconds: 5
+  offline: fail             # fail | read_cache
+  cache_ttl_seconds: 300
+
+identity:
+  # Local persona name -> remote persona label. Labels are not grants.
+  personas:
+    default: personal
+  # Logical project slug -> local persona name.
+  projects:
+    example-project: default
+
+budgets:
+  context_budget_chars: 3000
+  context_budget_tokens: 1500
+  review_threshold: 10
+  max_conversation_buffer: 50
+  min_interval_ms: 180000
+  max_reviews_per_day: 20
+  max_reviews_per_day_per_project: 10
+  max_concurrent_reviews: 1
+  review_timeout_ms: 1800000
+  max_review_tokens: 6000
+  max_record_tokens: 1500
+  max_skill_changes_per_review: 1
+
+# Optional, advisory only, off by default. The alias must exist on your proxy;
+# no model name is assumed by this repository.
+decisions:
+  enabled: false
+  model: example-decision-alias
+  key_ref: env:AUTOLEARN_INFERENCE_KEY
+  timeout_seconds: 10
+  max_questions: 4
+  context_budget_tokens: 4000
+  question_budget_tokens: 1000
+  max_calls_per_run: 1
+  max_calls_per_day: 20
