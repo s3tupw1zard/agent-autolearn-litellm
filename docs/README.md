@@ -35,6 +35,11 @@ Start with the [High-Level Design](./high-level-design.md) — it has a status c
 > retention, composer, shift detector, inspector UI all live) — the HLD status
 > rows reflect this.
 
+### Optional central backend
+
+- [Operator guide](../litellm-integration/README.md) — deployment, roles and keys, migration, security, costs and the staging gate for the opt-in LiteLLM backend.
+- [Design record](./designs/litellm-integration/README.md) — source-pinned contracts and the A01–A16 design, test matrix and [upstream PR plan](./designs/litellm-integration/pr-plan.md).
+
 ## Conventions
 
 - **LLD** (Low-Level Design): describes a single component's architecture, data structures, and edge cases. One per feature area.

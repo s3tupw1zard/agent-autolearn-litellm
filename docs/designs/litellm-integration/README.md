@@ -18,6 +18,7 @@ See [A12 optional decisions](decisions.md) for the opt-in Decisions/System One c
 See [A13 V2/OpenChamber lifecycle](v2-lifecycle.md) for the verified OpenCode 2.4.2 plugin/event API, review-unit dedupe, parent/child bundling, compaction/restart handling and the V1/pi boundary.
 See [A14 efficiency and privacy](efficiency.md) for the configured review/central-memory limits, the adaptive transport deadline, slice accounting, parallel slots and the local/central data matrix.
 See [A15 test matrix](test-matrix.md) for the per-requirement coverage inventory, the gaps closed by synthetic tests, the skipped-by-default staging gate and the live-only remainder.
+See [A16 upstream plan](pr-plan.md) for the six stacked proposal branches, their gate results and the ready-to-use pull request descriptions.
 
 ## Persistence inventory
 
