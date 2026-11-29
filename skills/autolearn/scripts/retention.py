@@ -15,6 +15,7 @@ from pathlib import Path
 
 import registry
 from registry import MemoryRegistry
+from storage import MemoryBackend
 
 DEFAULT_CONFIG = {
     "retention_lambda": 0.03,
@@ -84,7 +85,7 @@ def tier_of(score: float, config: dict = DEFAULT_CONFIG) -> str:
 
 
 # @spec MI-RTN-005
-def score_all(registry_obj: MemoryRegistry, config: dict = DEFAULT_CONFIG,
+def score_all(registry_obj: MemoryBackend, config: dict = DEFAULT_CONFIG,
               now: str | None = None) -> dict:
     now = now or today()
     summary = {"total": 0, "hot": 0, "warm": 0, "cold": 0, "evictable": 0}
@@ -101,7 +102,7 @@ def score_all(registry_obj: MemoryRegistry, config: dict = DEFAULT_CONFIG,
 
 
 # @spec MI-RTN-006
-def eviction_candidates(registry_obj: MemoryRegistry, config: dict = DEFAULT_CONFIG,
+def eviction_candidates(registry_obj: MemoryBackend, config: dict = DEFAULT_CONFIG,
                         now: str | None = None) -> list[dict]:
     now = now or today()
     out = []
@@ -118,7 +119,7 @@ def eviction_candidates(registry_obj: MemoryRegistry, config: dict = DEFAULT_CON
 
 
 # @spec MI-RTN-007
-def evict(registry_obj: MemoryRegistry, config: dict = DEFAULT_CONFIG,
+def evict(registry_obj: MemoryBackend, config: dict = DEFAULT_CONFIG,
           now: str | None = None, dry_run: bool = False) -> dict:
     now = now or today()
     cands = eviction_candidates(registry_obj, config, now)

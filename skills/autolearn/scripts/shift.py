@@ -18,6 +18,7 @@ from pathlib import Path
 
 import registry
 from registry import MemoryRegistry, topic_signature
+from storage import MemoryBackend
 
 DEFAULT_CONFIG = {
     "shift_window": 3,
@@ -154,7 +155,7 @@ def save_candidates(persona_dir: Path, candidates: list[dict]) -> None:
 
 
 # @spec MI-SFT-004, MI-SFT-005, MI-SFT-006, MI-SFT-007, MI-SFT-008, MI-SFT-009
-def scan(reg: MemoryRegistry, persona_dir: Path, config: dict = DEFAULT_CONFIG,
+def scan(reg: MemoryBackend, persona_dir: Path, config: dict = DEFAULT_CONFIG,
          now: str | None = None) -> list[dict]:
     now = now or today()
     sightings = load_jsonl(topics_path(persona_dir))
