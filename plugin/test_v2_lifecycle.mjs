@@ -227,6 +227,29 @@ test("a restarted service does not review the same slice again", () => {
   assert.equal(restarted.candidate("s", "idle"), null, "same slice after restart is deduped")
 })
 
+test("session.deleted forgets buffered state and its checkpoint entry", () => {
+  let stored = null
+  const checkpoint = {
+    load: () => stored,
+    save: (state) => { stored = JSON.parse(JSON.stringify(state)) },
+  }
+  const { lc } = make({ checkpoint })
+  lc.handle(created("s"))
+  lc.append("s", "assistant", "one")
+  lc.append("s", "assistant", "two")
+  assert.equal(lc.state("s").buffer.length, 2)
+
+  const actions = lc.handle({ type: "session.deleted", data: { sessionID: "s" } })
+  assert.deepEqual(actions, [{ type: "forget", sessionID: "s" }])
+  assert.equal(stored.sessions.s, undefined, "checkpoint no longer lists the deleted session")
+  assert.equal(lc.size(), 0, "the session is dropped from memory")
+
+  // A later session that reuses the id must not inherit the deleted buffer.
+  lc.handle(created("s"))
+  assert.equal(lc.state("s").buffer.length, 0)
+  assert.deepEqual(lc.snapshot().sessions.s.digests, [])
+})
+
 test("user/system aborts do not review; inactivity does", () => {
   for (const reason of ["user", "shutdown", "superseded"]) {
     const { lc, clock } = make()
